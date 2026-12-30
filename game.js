@@ -419,8 +419,9 @@ class Game {
         this.lastRaiseSize = inc;
         for (const o of this.players) if (o.id !== p.id && o.inHand && !o.folded) o.acted = false;
       }
-      p.acted = true; p.lastAction = (type === 'allin' ? '全下 ' : '加注 ') + target;
-      this.addLog(`${p.name} ${type === 'allin' ? '全下' : '加注'}到 ${target}`);
+      const isOpenBet = type === 'raise' && this.street !== 'preflop' && inc === target && p.streetBet === target && target > 0 && !this.players.some(o => o.id !== p.id && o.streetBet > 0);
+      p.acted = true; p.lastAction = (type === 'allin' ? '全下 ' : isOpenBet ? '下注 ' : '加注 ') + target;
+      this.addLog(`${p.name} ${type === 'allin' ? '全下' : isOpenBet ? '下注' : '加注'}到 ${target}`);
     } else return { error: '未知行動' };
     return this.afterAction();
   }
@@ -494,7 +495,7 @@ class Game {
         createdAt: this.t,
       };
       this.phase = 'showWindow';
-      this.phaseEndsAt = this.t + 2000;
+      this.phaseEndsAt = this.t + 3000; // 秀牌決定窗 3 秒（2026-12-30 用戶定案）
     } else {
       this.phase = 'handEnd';
       this.phaseEndsAt = this.t + 1500;
@@ -536,7 +537,7 @@ class Game {
     this.addLog(this.lastResult.text);
     this.checkChipEliminations(firstWinner ? firstWinner.id : null);
     this.phase = 'handEnd';
-    this.phaseEndsAt = this.t + 2000; // 攤牌勝停 2 秒看結果
+    this.phaseEndsAt = this.t + 3000; // 攤牌勝停 3 秒看結果
     this.afterHandEndCheck();
   }
 
@@ -581,10 +582,11 @@ class Game {
     if (ps.winnerId !== playerId || ps.resolved) return { error: '只有贏家能決定秀牌' };
     const winner = this.player(playerId);
     ps.resolved = true;
-    if (choice === 'none') { this.addLog(`${winner.name} 選擇不秀牌`); return { ok: true }; }
+    if (choice === 'none') { this.addLog(`${winner.name} 選擇不秀牌`); this.phaseEndsAt = Math.min(this.phaseEndsAt, this.t + 400); return { ok: true }; }
     const half = choice === 'show1';
     const shown = half ? [winner.cards[0]] : winner.cards.slice();
     this.shownCards = { playerId: winner.id, cards: shown.map(c => ({ ...c })) };
+    this.phaseEndsAt = this.t + 3000; // 秀了牌要攤在桌上 3 秒給全桌看（2026-12-30 用戶定案）
     const cls = ps.classification;
     const victims = ps.foldedOpps.map(id => this.player(id)).filter(p => p && !p.eliminated);
     const eff = v => half ? Math.ceil(v / 2) : v;
