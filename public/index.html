@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>德州撲克</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- 大廳 -->
+  <section id="lobby">
+    <h1>🃏 德州撲克</h1>
+    <p class="tagline">免註冊、點開就玩，跟朋友隨時開一桌。</p>
+    <label class="field">你的暱稱
+      <input id="nick" maxlength="12" placeholder="例如：阿傑">
+    </label>
+
+    <div class="card">
+      <h2>開一桌</h2>
+      <div class="row">
+        <span>模式</span>
+        <label><input type="radio" name="mode" value="normal" checked> 一般模式</label>
+        <label><input type="radio" name="mode" value="blood"> 🩸 血條模式</label>
+      </div>
+      <div class="row">
+        <span>幾人到齊開局</span>
+        <select id="minPlayers">
+          <option value="2" selected>2 人</option><option value="3">3 人</option>
+          <option value="4">4 人</option><option value="5">5 人</option>
+          <option value="6">6 人</option><option value="7">7 人</option>
+          <option value="8">8 人</option><option value="9">9 人</option>
+        </select>
+      </div>
+      <div class="row">
+        <span>盲注 / 起始籌碼</span><span class="dim">10 / 20 ・ 1,000（50BB）</span>
+      </div>
+      <div class="row disabled-row">
+        <span>深籌桌 200BB</span><span class="badge">即將推出（深籌桌券）</span>
+      </div>
+      <button id="btnCreate" class="primary big">開房間</button>
+    </div>
+
+    <div class="card">
+      <h2>加入朋友的桌</h2>
+      <div class="row">
+        <input id="joinCode" maxlength="6" placeholder="輸入 6 碼房間代碼" class="code-input">
+        <button id="btnJoin" class="primary">加入</button>
+      </div>
+    </div>
+    <p id="lobbyMsg" class="msg"></p>
+
+    <div class="card info">
+      <h2>🛡️ 公平機制</h2>
+      <p>每一手牌在發牌前，伺服器就先把整副牌的順序算出一個「指紋」（SHA-256 雜湊）公佈在紀錄裡；這一手打完後會公開完整牌序，任何人都能自己重算指紋比對，證明牌沒有被中途換掉。洗牌用的是密碼學等級的亂數，不是隨便亂數。所有牌局、下注、底池和結算都由伺服器計算，你在自己裝置上改數字不會生效；別人的底牌在攤牌前，伺服器根本不會把資料送到你的裝置。</p>
+      <h2>©️ 創作保護</h2>
+      <p>本遊戲的核心評分與牌局邏輯只在伺服器運算，前端只負責顯示與動畫，複製前端也拿不到核心、沒有伺服器就無法運作。遊戲名稱、美術與程式碼受著作權保護，未經授權請勿抄襲、重製或逆向工程。本遊戲使用純娛樂籌碼，不可兌現、不可轉讓。</p>
+    </div>
+  </section>
+
+  <!-- 牌桌 -->
+  <section id="table" class="hidden">
+    <header id="topbar">
+      <div class="room-info">房間 <b id="roomCodeLabel"></b> <span id="modeLabel" class="dim"></span></div>
+      <div class="top-btns">
+        <button id="btnInvite">邀請朋友</button>
+        <button id="btnMute" title="音效開關">🔊</button>
+        <button id="btnLog">紀錄</button>
+        <button id="btnLeave" class="danger">離桌</button>
+      </div>
+    </header>
+
+    <div id="invitePanel" class="hidden panel">
+      <p>把邀請網址貼給朋友，他點開就直接進這一桌，不用註冊、不用打代碼。</p>
+      <input id="inviteUrl" readonly>
+      <div class="row">
+        <button id="btnCopy" class="primary">複製邀請網址</button>
+        <button id="btnShare" class="hidden">分享邀請</button>
+      </div>
+      <p id="copyMsg" class="msg"></p>
+      <div class="qr-wrap">
+        <img id="qrImg" alt="邀請網址 QR Code" width="180" height="180">
+        <p class="dim">房間代碼（手動加入用）：<b id="roomCodeText"></b></p>
+      </div>
+    </div>
+
+    <div id="waitBar" class="hidden"></div>
+    <div id="hostBar" class="hidden">
+      <button id="btnAddBot">＋ 加入電腦</button>
+      <button id="btnRemoveBot">－ 移除電腦</button>
+      <button id="btnRestart" class="hidden">🔄 重開整場</button>
+    </div>
+
+    <div id="felt">
+      <div id="center">
+        <div id="potVisual"></div>
+        <div id="potLabel"></div>
+        <div id="potsLabel" class="dim"></div>
+        <div id="board"></div>
+        <div id="phaseMsg"></div>
+        <div id="showPrompt" class="hidden"></div>
+      </div>
+      <div id="seats"></div>
+    </div>
+
+    <div id="actionBar" class="hidden">
+      <div id="myTimer"><div id="myTimerFill"></div><span id="myTimerText"></span></div>
+      <div class="act-row">
+        <button id="btnFold" class="act danger">棄牌</button>
+        <button id="btnCheck" class="act">讓牌</button>
+        <button id="btnCall" class="act primary"></button>
+      </div>
+      <div class="act-row">
+        <input id="raiseRange" type="range" step="10">
+        <input id="raiseInput" type="number" inputmode="numeric">
+        <button id="btnRaise" class="act primary">加注</button>
+        <button id="btnAllin" class="act warn">全下</button>
+      </div>
+    </div>
+
+    <aside id="logPanel" class="hidden">
+      <h3>牌局紀錄</h3>
+      <div id="verifyBox"></div>
+      <div id="logList"></div>
+    </aside>
+  </section>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
