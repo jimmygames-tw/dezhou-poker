@@ -6,7 +6,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { Game, PERSONALITIES } = require('./game');
+const { Game } = require('./game');
 
 const PORT = Number(process.env.PORT || 8080);
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -133,7 +133,7 @@ const server = http.createServer(async (req, res) => {
             const nm = names.find(n => !used.has('電腦・' + n)) || '電腦' + (room.game.players.length + 1);
             const bot = room.game.addPlayer('電腦・' + nm.replace('電腦・', ''), true);
             room.avatars.set(bot.id, pickBotChar(room));
-            room.game.addLog(`🤖 房主加入電腦玩家 ${bot.name}（${PERSONALITIES[bot.personality].label}型）`);
+            room.game.addLog(`🤖 房主加入電腦玩家 ${bot.name}`); // 紀錄不寫電腦個性（用戶定案：個性標籤不得出現在客戶端）
             room.game.maybeStart();
             return sendJson(res, 200, { ok: true, botId: bot.id });
           }

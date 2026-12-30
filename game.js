@@ -586,7 +586,7 @@ class Game {
     const half = choice === 'show1';
     const shown = half ? [winner.cards[0]] : winner.cards.slice();
     this.shownCards = { playerId: winner.id, cards: shown.map(c => ({ ...c })) };
-    this.phaseEndsAt = this.t + 3000; // 秀了牌要攤在桌上 3 秒給全桌看（2026-12-30 用戶定案）
+    this.phaseEndsAt = this.t + 4000; // 秀牌結果（秀出的牌＋攻防雙方反應）整段停留 4 秒再進下一手（2026-12-30 用戶定案；決定窗本身仍 3 秒不變）
     const cls = ps.classification;
     const victims = ps.foldedOpps.map(id => this.player(id)).filter(p => p && !p.eliminated);
     const eff = v => half ? Math.ceil(v / 2) : v;
@@ -719,7 +719,7 @@ class Game {
       const revealed = isSelf || (inShowdown && p.inHand && !p.folded) || (this.shownCards && this.shownCards.playerId === p.id);
       return {
         id: p.id, name: p.name, isBot: p.isBot,
-        personality: p.isBot ? PERSONALITIES[p.personality].label : null,
+        // 電腦個性（緊兇／鬆兇等）只供伺服器內部決策，絕不送給客戶端，避免被從狀態資料看出
         chips: p.chips, hp: p.hp, inHand: p.inHand, folded: p.folded, allIn: p.allIn,
         streetBet: p.streetBet, committed: p.committed, eliminated: p.eliminated,
         lastAction: p.lastAction, isDealer: p.id === this.dealerId, isTurn: p.id === this.turnId,
