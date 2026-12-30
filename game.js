@@ -590,17 +590,24 @@ class Game {
     const cls = ps.classification;
     const victims = ps.foldedOpps.map(id => this.player(id)).filter(p => p && !p.eliminated);
     const eff = v => half ? Math.ceil(v / 2) : v;
+    // 玩家選「補血」就是補血：不分秀別（實力秀／普通秀／炸唬秀都一樣），秀兩張 +6、秀一張 +3，
+    // 同時放棄扣對方血。舊邏輯只有普通秀認補血，被判實力／炸唬時默默改走扣血、補血變 0（空間版同款 bug，2026-12-31 用戶指示修）。
+    // 紀錄回報「實際」補到的數字；血量已滿要明寫已滿，不假裝有補。
+    if (mode2 === 'heal') {
+      const before = winner.hp;
+      winner.hp = Math.min(100, winner.hp + eff(6));
+      const gained = winner.hp - before;
+      if (gained > 0) this.addLog(`💚 ${winner.name} 秀牌補血，實際補 +${gained} 血（目前 ${winner.hp}）`);
+      else this.addLog(`💚 ${winner.name} 秀牌補血，但血量已滿（100），未補到血`);
+      return { ok: true };
+    }
     if (cls.kind === 'strong') {
       for (const v of victims) this.damageHp(v, eff(5), winner, '實力秀');
       this.addLog(`🔥 ${winner.name} 秀出${HAND_NAMES[cls.handCat]}（實力秀），對手各 -${eff(5)} 血`);
     } else if (cls.kind === 'normal') {
-      if (mode2 === 'heal') {
-        winner.hp = Math.min(100, winner.hp + eff(6));
-        this.addLog(`💚 ${winner.name} 普通秀牌，補自己 +${eff(6)} 血`);
-      } else {
-        for (const v of victims) this.damageHp(v, eff(3), winner, '普通秀');
-        this.addLog(`✨ ${winner.name} 普通秀牌，對手各 -${eff(3)} 血`);
-      }
+      // 補血已在上方統一處理（mode2==='heal' 先行返回），走到這裡的普通秀一律扣血
+      for (const v of victims) this.damageHp(v, eff(3), winner, '普通秀');
+      this.addLog(`✨ ${winner.name} 普通秀牌，對手各 -${eff(3)} 血`);
     } else {
       for (const v of victims) {
         const key = v.id + '>' + winner.id;
