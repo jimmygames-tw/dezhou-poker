@@ -338,16 +338,7 @@ const BLOOD_SIZES = {
 function bloodSizes() { return window.innerWidth <= 480 ? BLOOD_SIZES.mobile : BLOOD_SIZES.desktop; }
 /* 最左／最右座位：角色站左邊會超出畫面 → 改站牌上方（above）；其餘角色站牌左邊（side） */
 function bloodSeatMode(pos) { return (pos.x < 26 || pos.x > 74) ? 'above' : 'side'; }
-/* 以實際桌布尺寸把座位錨點夾進畫面，整組（角色＋牌＋資訊）不切邊 */
-function clampBloodAnchor(pos, mode) {
-  const fw = $('felt').clientWidth, fh = $('felt').clientHeight;
-  if (!fw || !fh) return pos;
-  const sz = bloodSizes()[mode];
-  let px = pos.x / 100 * fw, py = pos.y / 100 * fh;
-  px = Math.max(sz.w / 2 + 4, Math.min(fw - sz.w / 2 - 4, px));
-  py = Math.max(sz.h / 2 + 4, Math.min(fh - sz.h / 2 - 4, py));
-  return { x: px / fw * 100, y: py / fh * 100 };
-}
+/* 座位錨點的夾限與避讓改由下方「版面分區幾何」統一處理（resolveAnchor） */
 /* 射線離開 bbox 的距離（slab 法）：供下注堆定位，保證下注堆不覆蓋角色＋牌 */
 function rayExit(ax, ay, ux, uy, l, t, r, b) {
   let tmin = -Infinity, tmax = Infinity;
@@ -360,45 +351,269 @@ function rayExit(ax, ay, ux, uy, l, t, r, b) {
 }
 /* 下注籌碼堆位置（血條模式）：沿座位→桌心射線，放在角色＋牌範圍之外、留 8px 間隔，下注動線淨空；
  * obstacles 為全桌各座位「角色＋牌」包圍盒（px），候選點若落進任一包圍盒（依下注堆半徑膨脹），沿射線推離 */
-function bloodBetPos(pos, mode, obstacles) {
+/* 籌碼堆實際尺寸（依金額分級，與 chipStackHtml 相同邏輯）：小額注很小、全下才大。
+ * 舊版一律用最大尺寸 116×54 避讓，在小桌布上根本找不到位置；改依金額算真實盒。 */
+function betHalf(amount) {
+  const tiers = [20, 100, 300, 800, 2000, 5000];
+  let lvl = tiers.findIndex(t => amount <= t);
+  if (lvl < 0) lvl = tiers.length;
+  const cols = Math.min(4, 1 + Math.floor(lvl / 2));
+  const chipH = 7 + (1 + lvl) * 5; // 最高柱 2+lvl 顆，每顆淨高約 5px
+  const w = Math.max(cols * 28, textW(String(amount), 12)); // 金額標籤在 DOM 就是原始數字（.amt）
+  return { w: w / 2 + 2, h: (chipH + 15) / 2 + 2 };
+}
+/* 通用籌碼堆／莊家鈕落點搜尋：首選「座位朝桌心前方、退出自己主盒後」的位置；
+ * 撞到障礙時依離首選點的距離由近到遠試：沿射線前進、左右橫移、斜向，
+ * 傳回第一個完全不撞障礙的點；全落空才用沿射線推離的備援（允許越過桌心，不再用 0.92 上限把堆推回障礙裡）。
+ * obstacles 皆為原始盒，碰撞用盒對盒（間距 4）。ownMain 會自動加入障礙（堆不得壓回自己的角色＋牌）。 */
+function placeBetBox(ax, ay, ux, uy, half, ownMain, obstacles, fw, fh) {
+  const obs = ownMain ? obstacles.concat([ownMain]) : obstacles.slice();
+  const clearAt = (px, py) => {
+    const box = { l: px - half.w, r: px + half.w, t: py - half.h, b: py + half.h };
+    if (box.l < 2 || box.t < 2 || box.r > fw - 2 || box.b > fh - 2) return false;
+    return !obs.some(ob => rectHit(box, ob, 4));
+  };
+  const exitFor = (dx, dy) => { // 射線離開「以 half 膨脹的 ownMain」的距離＝堆盒剛好離開自己主盒的中心距離
+    if (!ownMain) return 0;
+    const t = rayExit(ax, ay, dx, dy, ownMain.l - half.w, ownMain.t - half.h, ownMain.r + half.w, ownMain.b + half.h);
+    return t == null ? 0 : t;
+  };
+  const d0 = exitFor(ux, uy) + 8;
+  const P0 = { x: ax + ux * d0, y: ay + uy * d0 };
+  const cands = [{ x: P0.x, y: P0.y, d: 0 }];
+  const add = (x, y) => cands.push({ x, y, d: Math.hypot(x - P0.x, y - P0.y) });
+  for (let k = 1; k <= 8; k++) add(ax + ux * (d0 + k * 18), ay + uy * (d0 + k * 18));
+  const nx = -uy, ny = ux; // 射線的垂直方向（左右橫移）
+  for (const dd of [d0, d0 + 36]) for (const ss of [1, -1]) for (const off of [half.w + 42, half.w + 92]) {
+    add(ax + ux * dd + nx * off * ss, ay + uy * dd + ny * off * ss);
+  }
+  for (const ang of [0.6, -0.6, 1.15, -1.15]) {
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    const dx2 = ux * ca - uy * sa, dy2 = ux * sa + uy * ca;
+    const dd = exitFor(dx2, dy2) + 8;
+    add(ax + dx2 * dd, ay + dy2 * dd);
+    add(ax + dx2 * (dd + 34), ay + dy2 * (dd + 34));
+  }
+  cands.sort((a, b) => a.d - b.d);
+  for (const c of cands) {
+    const qx = Math.max(half.w + 2, Math.min(fw - half.w - 2, c.x));
+    const qy = Math.max(half.h + 2, Math.min(fh - half.h - 2, c.y));
+    if (clearAt(qx, qy)) return { x: qx, y: qy };
+  }
+  // 備援：沿射線逐一推離障礙（舊行為，但拿掉 len*0.92 上限——那個上限會把已被推出底池列的堆又拉回列裡）
+  let d = d0;
+  for (let iter = 0; iter < 4; iter++) {
+    const bx = ax + ux * d, by = ay + uy * d;
+    let pushed = false;
+    for (const ob of obs) {
+      const oL = ob.l - half.w, oR = ob.r + half.w, oT = ob.t - half.h, oB = ob.b + half.h;
+      if (bx > oL && bx < oR && by > oT && by < oB) {
+        const tOut = rayExit(ax, ay, ux, uy, oL, oT, oR, oB);
+        if (tOut != null && tOut + 2 > d) { d = tOut + 2; pushed = true; }
+      }
+    }
+    if (!pushed) break;
+  }
+  return {
+    x: Math.max(half.w + 2, Math.min(fw - half.w - 2, ax + ux * d)),
+    y: Math.max(half.h + 2, Math.min(fh - half.h - 2, ay + uy * d)),
+  };
+}
+function bloodBetPos(pos, mode, obstacles, amount) {
   const fw = $('felt').clientWidth, fh = $('felt').clientHeight;
-  if (!fw || !fh) return { x: pos.x + (50 - pos.x) * 0.38, y: pos.y + (46 - pos.y) * 0.38 };
+  if (!fw || !fh) return { x: pos.x + (50 - pos.x) * 0.38, y: pos.y + (46 - pos.y) * 0.38, hw: 58, hh: 27 };
   const sz = bloodSizes()[mode];
   const ax = pos.x / 100 * fw, ay = pos.y / 100 * fh;
   const cx = fw * 0.5, cy = fh * 0.46;
-  const dx = cx - ax, dy = cy - ay;
-  const len = Math.hypot(dx, dy) || 1;
-  const ux = dx / len, uy = dy / len;
-  const L = ax - sz.mainW / 2, Rr = ax + sz.mainW / 2, T = ay - sz.h / 2, B = T + sz.mainH;
-  const tExit = rayExit(ax, ay, ux, uy, L, T, Rr, B);
-  const support = Math.abs(ux) * 58 + Math.abs(uy) * 27; // 下注堆最寬約 112×50 的半徑投影＋餘裕
-  let d = (tExit == null ? len * 0.42 : tExit + support + 8);
-  if (obstacles) {
-    for (let iter = 0; iter < 3; iter++) {
-      const bx = ax + ux * d, by = ay + uy * d;
-      let pushed = false;
-      for (const ob of obstacles) {
-        const oL = ob.l - 58, oR = ob.r + 58, oT = ob.t - 27, oB = ob.b + 27;
-        if (bx > oL && bx < oR && by > oT && by < oB) {
-          const tOut = rayExit(ax, ay, ux, uy, oL, oT, oR, oB);
-          if (tOut != null && tOut + 2 > d) { d = tOut + 2; pushed = true; }
-        }
-      }
-      if (!pushed) break;
+  let ux = cx - ax, uy = cy - ay;
+  const len = Math.hypot(ux, uy) || 1; ux /= len; uy /= len;
+  const half = betHalf(amount || 0);
+  const mainBox = { l: ax - sz.mainW / 2, r: ax + sz.mainW / 2, t: ay - sz.h / 2, b: ay - sz.h / 2 + sz.mainH };
+  const pt = placeBetBox(ax, ay, ux, uy, half, mainBox, obstacles || [], fw, fh);
+  return { x: pt.x / fw * 100, y: pt.y / fh * 100, hw: half.w, hh: half.h };
+}
+
+/* ---------- 版面分區幾何：桌級資訊保留區＋座位關鍵元素避讓 ----------
+ * 桌級資訊有固定保留區：街次橫幅（桌布最上方膠囊條）、公共牌、底池列（公共牌正下方一列）。
+ * 座位錨點定案前先避讓：血條／名字／倒數膠囊不得進入保留區，也不得與已定案座位的關鍵元素互撞；
+ * 下注堆、秀牌堆、頭頂飄字同樣把保留區列為障礙。所有座標為 px、原點在桌布左上。 */
+const ZONE_GAP = 6;   // 關鍵元素與保留區／彼此之間的安全間距
+const PILL_H = 23;    // 尺寸表 h 含的膠囊餘裕；膠囊已改浮動徽章不佔高度，seatHeff 一律扣除
+function textW(str, fontPx) { // 文字墨水寬估算（CJK 約 1em、拉丁約 0.58em），量測與避讓共用
+  let w = 0;
+  for (const ch of String(str)) w += (ch.codePointAt(0) > 0x2000 ? fontPx : fontPx * 0.58);
+  return Math.ceil(w);
+}
+function rectHit(a, b, gap) {
+  return !!a && !!b && a.l < b.r + gap && a.r > b.l - gap && a.t < b.b + gap && a.b > b.t - gap;
+}
+function stackWidth(amount) { // 與 chipStackHtml 相同分級的寬度估算（籌碼堆／底池列共用）
+  if (!amount) return 0;
+  const tiers = [20, 100, 300, 800, 2000, 5000];
+  let lvl = tiers.findIndex(t => amount <= t);
+  if (lvl < 0) lvl = tiers.length;
+  const cols = Math.min(4, 1 + Math.floor(lvl / 2));
+  return cols * 28 + 4;
+}
+/* 血條座位尺寸補充：hpW=血條列寬、cardsW=兩張小牌寬（side 模式 charcol 定位用） */
+const BLOOD_EXTRA = {
+  desktop: { side: { hpW: 102, cardsW: 67 }, above: { hpW: 112, cardsW: 67 } },
+  mobile: { side: { hpW: 92, cardsW: 59 }, above: { hpW: 100, cardsW: 59 } },
+};
+function bloodExtra() { return window.innerWidth <= 480 ? BLOOD_EXTRA.mobile : BLOOD_EXTRA.desktop; }
+/* 一般模式座位尺寸（無角色／血條；nameOff=名字距組頂的距離） */
+const NORMAL_SIZES = {
+  desktop: { w: 118, h: 172, mainW: 118, mainH: 172, nameOff: 48 },
+  mobile: { w: 102, h: 164, mainW: 102, mainH: 164, nameOff: 48 },
+};
+function normalSizes() { return window.innerWidth <= 480 ? NORMAL_SIZES.mobile : NORMAL_SIZES.desktop; }
+function seatHeff(sz, opts) { return opts.blood ? sz.h - PILL_H : sz.h; } // 倒數膠囊已改為座位右上角的浮動徽章（不佔直向高度），血條座位高度一律用不含膠囊的值
+/* 座位各元素盒：group=整組、main=角色＋牌、hp=血條、name=名字墨水盒、pill=倒數膠囊、charCx=角色欄中心 x */
+function seatBoxes(ax, ay, sz, opts) {
+  const Heff = seatHeff(sz, opts);
+  const g = { l: ax - sz.w / 2, r: ax + sz.w / 2, t: ay - Heff / 2, b: ay + Heff / 2 };
+  const main = { l: ax - sz.mainW / 2, r: ax + sz.mainW / 2, t: g.t, b: g.t + sz.mainH };
+  let hp = null, charCx = ax;
+  if (opts.blood) {
+    const ex = bloodExtra()[opts.mode];
+    if (opts.mode === 'side') {
+      const total = ex.hpW + 6 + ex.cardsW;
+      const charL = main.l + (sz.mainW - total) / 2;
+      hp = { l: charL + 17, r: charL + ex.hpW - 24, t: g.t, b: g.t + 13 };
+      charCx = charL + ex.hpW / 2;
+    } else {
+      hp = { l: ax - ex.hpW / 2 + 17, r: ax + ex.hpW / 2 - 24, t: g.t, b: g.t + 13 };
     }
   }
-  d = Math.min(d, len * 0.92);
-  let bx = ax + ux * d, by = ay + uy * d;
-  bx = Math.max(60, Math.min(fw - 60, bx));
-  by = Math.max(29, Math.min(fh - 29, by));
-  return { x: bx / fw * 100, y: by / fh * 100 };
+  const nameW = Math.min(sz.w, textW(opts.name, 12) + 6);
+  const nameT = opts.blood ? g.t + sz.mainH + 2 : g.t + sz.nameOff;
+  const name = { l: ax - nameW / 2, r: ax + nameW / 2, t: nameT, b: nameT + 15 };
+  const pill = (opts.blood && opts.hasPill) ? { l: g.l + 2, r: g.l + 68, t: g.t + 18, b: g.t + 40 } : null; // 膠囊改掛座位左肩（浮動徽章）：在血條下方、牌的左方，不吊在名字下撐長座位、也不壓自己的血條／手牌
+  return { group: g, main, hp, name, pill, charCx };
 }
+/* 錨點定案：先夾進畫面（整組不切邊），再逐一推離障礙（保留區＋已定案座位的關鍵元素） */
+function resolveAnchor(ax, ay, sz, opts, obstacles, fw, fh) {
+  const Heff = seatHeff(sz, opts);
+  const clampA = () => {
+    ax = Math.max(sz.w / 2 + 4, Math.min(fw - sz.w / 2 - 4, ax));
+    ay = Math.max(Heff / 2 + 4, Math.min(fh - Heff / 2 - 4, ay));
+  };
+  clampA();
+  let boxes = seatBoxes(ax, ay, sz, opts);
+  for (let iter = 0; iter < 24; iter++) {
+    let hit = null, hitOb = null;
+    for (const kb of [boxes.hp, boxes.name, boxes.pill]) {
+      if (!kb) continue;
+      for (const ob of obstacles) if (rectHit(kb, ob, ZONE_GAP)) { hit = kb; hitOb = ob; break; }
+      if (hit) break;
+    }
+    if (!hit) break;
+    const ox = Math.min(hit.r, hitOb.r) - Math.max(hit.l, hitOb.l);
+    const oy = Math.min(hit.b, hitOb.b) - Math.max(hit.t, hitOb.t);
+    const ocx = (hitOb.l + hitOb.r) / 2, ocy = (hitOb.t + hitOb.b) / 2;
+    // 推出方向不靠單一規則猜（錨點／關鍵盒中心都會在某些幾何下判反，例如名字在錨點下方、
+    // 障礙卻在錨點與名字之間）：沿穿透較小的軸，兩個方向都試，取撞擊數較少的一邊。
+    // 只差在間距內（未實際重疊）時推距很小，更要靠評分選對方向，否則會越推越近、整列座位連環漂移。
+    const axisX = ox < oy;
+    const dist = (axisX ? ox : oy) + ZONE_GAP;
+    const dirPref = axisX
+      ? (ax !== ocx ? (ax > ocx ? 1 : -1) : ((hit.l + hit.r) / 2 >= ocx ? 1 : -1))
+      : (ay !== ocy ? (ay > ocy ? 1 : -1) : ((hit.t + hit.b) / 2 >= ocy ? 1 : -1));
+    const clampPt = (px, py) => ({
+      x: Math.max(sz.w / 2 + 4, Math.min(fw - sz.w / 2 - 4, px)),
+      y: Math.max(Heff / 2 + 4, Math.min(fh - Heff / 2 - 4, py)),
+    });
+    const scoreAt = (px, py) => {
+      const b2 = seatBoxes(px, py, sz, opts);
+      let sc = 0;
+      for (const kb of [b2.hp, b2.name, b2.pill]) if (kb && obstacles.some(ob => rectHit(kb, ob, ZONE_GAP))) sc++;
+      return sc;
+    };
+    const cA = clampPt(ax + (axisX ? dirPref * dist : 0), ay + (axisX ? 0 : dirPref * dist));
+    const cB = clampPt(ax - (axisX ? dirPref * dist : 0), ay - (axisX ? 0 : dirPref * dist));
+    const pick = scoreAt(cB.x, cB.y) < scoreAt(cA.x, cA.y) ? cB : cA;
+    ax = pick.x; ay = pick.y;
+    boxes = seatBoxes(ax, ay, sz, opts);
+  }
+  return { ax, ay, boxes };
+}
+const STREET_NAMES = { preflop: '翻牌前', flop: '翻牌圈', turn: '轉牌圈', river: '河牌圈', showdown: '攤牌' };
+function phaseTextFor(s) {
+  return s.phase === 'showWindow' ? '秀牌決定時間…' :
+    s.phase === 'handEnd' ? (s.lastResult ? s.lastResult.text : '') :
+    s.phase === 'playing' ? `第 ${s.handNumber} 手 ・ ${STREET_NAMES[s.street] || ''}` : '';
+}
+/* 桌級資訊保留區（與 style.css 的 #phaseMsg／#center／#potRow 版面一致） */
+let zoneRects = { banner: null, board: null, pot: null };
+let shownRect = null; // 秀牌堆目前的盒（飄字避讓用）
+function computeZones(s, fw, fh) {
+  const cx = fw / 2;
+  const centerY = fh * (s.mode === 'blood' ? 0.475 : 0.46); // 血條座位較高，中央堆疊略下移（CSS #felt.blood #center top:47.5%）替上座位讓出名字空間
+  const txt = phaseTextFor(s);
+  const bw = txt ? Math.min(fw - 16, textW(txt, 14) + 30) : 0;
+  const banner = txt ? { l: cx - bw / 2, r: cx + bw / 2, t: 8, b: 36 } : null;
+  const cardW = window.innerWidth <= 480 ? 38 : 44;
+  const boardW = s.board.length ? s.board.length * cardW + (s.board.length - 1) * 5 : 0;
+  const potOn = s.pot > 0;
+  const stackH = 62 + (potOn ? 6 + 38 : 0); // 公共牌 62 + 間隔 6 + 底池列 38
+  const stackT = centerY - stackH / 2;
+  const board = boardW ? { l: cx - boardW / 2, r: cx + boardW / 2, t: stackT, b: stackT + 62 } : null;
+  let pot = null;
+  if (potOn) {
+    let pw = stackWidth(s.pot) + 8 + textW(`底池 ${s.pot}`, 18) + 28;
+    if (s.pots && s.pots.length > 1) pw += 8 + textW(s.pots.map(p => `${p.label} ${p.amount}`).join(' ・ '), 13);
+    pot = { l: cx - pw / 2, r: cx + pw / 2, t: stackT + 68, b: stackT + 68 + 38 };
+  }
+  return { banner, board, pot };
+}
+/* 一般模式下注堆位置：與血條模式共用 placeBetBox 搜尋（避保留區＋座位組，依金額算真實盒） */
+function normalBetPos(pos, ownBox, obstacles, fw, fh, amount) {
+  const ax = pos.x / 100 * fw, ay = pos.y / 100 * fh;
+  const cx = fw * 0.5, cy = fh * 0.46;
+  let ux = cx - ax, uy = cy - ay;
+  const len = Math.hypot(ux, uy) || 1; ux /= len; uy /= len;
+  const half = betHalf(amount || 0);
+  const pt = placeBetBox(ax, ay, ux, uy, half, ownBox || null, obstacles || [], fw, fh);
+  return { x: pt.x / fw * 100, y: pt.y / fh * 100, hw: half.w, hh: half.h };
+}
+/* 秀牌堆專屬展示位置：從贏家座位朝 8 個方向找不撞保留區／任何座位組與關鍵元素的位置（優先朝桌心） */
+const SHOWN_HALF = { desktop: { w: 52, h: 34 }, mobile: { w: 48, h: 32 } };
+function shownHalf() { return window.innerWidth <= 480 ? SHOWN_HALF.mobile : SHOWN_HALF.desktop; }
+function placeShown(winAx, winAy, winMain, obstacles, fw, fh) {
+  const half = shownHalf();
+  const cx = fw * 0.5, cy = fh * 0.46;
+  let dx = cx - winAx, dy = cy - winAy;
+  const dl = Math.hypot(dx, dy) || 1; dx /= dl; dy /= dl;
+  const dirs = [
+    [dx, dy], [-dx, -dy], [-1, 0], [1, 0],
+    [dx - dy * 0.7, dy + dx * 0.7], [dx + dy * 0.7, dy - dx * 0.7],
+    [-dx - dy * 0.7, -dy + dx * 0.7], [-dx + dy * 0.7, -dy - dx * 0.7],
+  ];
+  const expMain = { l: winMain.l - half.w, r: winMain.r + half.w, t: winMain.t - half.h, b: winMain.b + half.h };
+  for (const [ux, uy] of dirs) {
+    const len = Math.hypot(ux, uy) || 1;
+    const nx = ux / len, ny = uy / len;
+    const tExit = rayExit(winAx, winAy, nx, ny, expMain.l, expMain.t, expMain.r, expMain.b);
+    if (tExit == null) continue;
+    let px = winAx + nx * (tExit + 6), py = winAy + ny * (tExit + 6);
+    px = Math.max(half.w + 2, Math.min(fw - half.w - 2, px));
+    py = Math.max(half.h + 2, Math.min(fh - half.h - 2, py));
+    const box = { l: px - half.w, r: px + half.w, t: py - half.h, b: py + half.h };
+    if (obstacles.some(ob => rectHit(box, ob, 2))) continue;
+    return { x: px / fw * 100, y: py / fh * 100, rect: box };
+  }
+  return null;
+}
+/* 最近一次渲染的幾何（量測／除錯用）：zones＋每座 group/main/hp/name/pill＋各籌碼堆盒 */
+const lastGeom = { fw: 0, fh: 0, zones: null, seats: {}, stacks: {}, shown: null, fx: [], dealer: null };
+window.__pokerGeom = () => lastGeom;
 
 /* ---------- 反應與飄字（由狀態差異與紀錄驅動，全桌同步看到） ---------- */
 const prevHp = {};      // pid -> 上次血量（算扣血／補血飄字）
 const angerLv = {};     // pid -> 怒氣層數（被炸唬累積，新一手遞減）
 const reactions = {};   // pid -> {cls, until} 短暫反應姿勢
 const lastPos = {};     // pid -> 目前顯示座標（飄字定位用）
+const headPos = {};     // pid -> 角色頭頂座標 {x,y}（%）（反應飄字起點，不壓到牌）
 const RX_CLASSES = ['rx-bet', 'rx-raise', 'rx-call', 'rx-win', 'rx-hurt', 'rx-blood'];
 
 /* ---------- 渲染節點快取（有變化才更新，避免 poll 全量重建導致動畫重播閃爍） ---------- */
@@ -471,19 +686,44 @@ function resetRenderCaches() {
   boardNodes = [];
   potSig = null; logSig = null; showSig = null;
 }
-function spawnFx(pid, cls, text, dx) {
-  const pos = lastPos[pid];
+/* 飄字：atHead 時從角色頭頂往上飄（不壓到牌）；掃掠盒（起點到上升終點）若撞到保留區或秀牌堆，
+ * 水平位移找空位，保證整段路徑不壓住橫幅／公共牌／底池／秀出的牌 */
+function spawnFx(pid, cls, text, dx, atHead, posOverride) {
+  const pos = (atHead && (posOverride || headPos[pid])) || lastPos[pid];
   if (!pos) return;
+  const felt = $('felt');
+  const fw = felt.clientWidth, fh = felt.clientHeight;
+  let px = fw ? pos.x / 100 * fw : 0, py = fh ? pos.y / 100 * fh : 0;
+  let swept = null;
+  if (atHead && fw && fh) {
+    swept = { l: px - 35, r: px + 35, t: py - 61, b: py + 21 }; // floatUp：中心由 +6 上升到 -46，盒高 ±15
+    if (cls === 'blooddrop') swept = { l: px - 40, r: px + 40, t: py - 14, b: py + 40 }; // 血滴從臉部往下飛濺（--dx ±28、滴約 22px、下墜 26px），掃掠盒與文字飄字不同
+    const obs = [zoneRects.banner, zoneRects.board, zoneRects.pot, shownRect].filter(Boolean);
+    if (obs.some(ob => rectHit(swept, ob, 2))) {
+      for (const off of [-56, 56, -104, 104, -150, 150]) {
+        const cand = { l: swept.l + off, r: swept.r + off, t: swept.t, b: swept.b };
+        if (cand.l < 2 || cand.r > fw - 2) continue;
+        if (!obs.some(ob => rectHit(cand, ob, 2))) { px += off; swept = cand; break; }
+      }
+    }
+    lastGeom.fx.push({ box: swept, at: Date.now(), cls, pid }); // 帶時間／類別／座位，量測才分得清是哪一手的哪種飄字
+    if (lastGeom.fx.length > 24) lastGeom.fx.shift();
+  }
   const el = document.createElement('span');
   el.className = 'fx ' + cls;
   el.textContent = text;
-  el.style.left = pos.x + '%'; el.style.top = pos.y + '%';
+  el.style.left = (fw ? px / fw * 100 : pos.x) + '%';
+  el.style.top = (fh ? py / fh * 100 : pos.y) + '%';
   if (dx !== undefined) el.style.setProperty('--dx', dx + 'px');
   el.dataset.exp = Date.now() + 4400; // 配合秀牌結果停留 4 秒，飄字／特效節點活到停留結束前後
-  $('felt').appendChild(el);
+  felt.appendChild(el);
 }
 function bloodSplat(pid) {
-  for (let i = 0; i < 5; i++) spawnFx(pid, 'blooddrop', '🩸', Math.round(Math.random() * 56 - 28));
+  // 血滴從「臉部」噴（座位組頂 +58px），不從頭頂上方起飛——受害者在上座位時才不會撞到頂部橫幅
+  const fh = $('felt').clientHeight;
+  const hp2 = headPos[pid];
+  const face = hp2 && fh ? { x: hp2.x, y: hp2.y + (22 + 58) / fh * 100 } : null;
+  for (let i = 0; i < 5; i++) spawnFx(pid, 'blooddrop', '🩸', Math.round(Math.random() * 56 - 28), true, face);
   setReaction(pid, 'rx-blood', 3900); // 撐到秀牌結果停留（4 秒）接近結束
 }
 function coinRain(pid) {
@@ -514,18 +754,84 @@ function render() {
   const ordered = s.players.map((p, i) => ({ p, displayIdx: (i - myIdx + s.players.length) % s.players.length }));
   const felt = $('felt');
   const blood = s.mode === 'blood';
+  const fw = felt.clientWidth, fh = felt.clientHeight;
+  // 桌級資訊保留區先算好，座位定案時逐一避讓
+  zoneRects = computeZones(s, fw, fh);
+  shownRect = null;
+  lastGeom.fw = fw; lastGeom.fh = fh; lastGeom.zones = zoneRects; lastGeom.seats = {}; lastGeom.stacks = {}; lastGeom.shown = null;
+  const zoneObs = [zoneRects.banner, zoneRects.board, zoneRects.pot].filter(Boolean);
   const seenPids = new Set();
   const desiredStacks = new Map();
   const bloodGeom = new Map(); // 血條模式：pid -> {pos, mode}，供下注堆避開全桌角色＋牌
+  const seatGeom = new Map();  // pid -> {ax, ay, boxes}（秀牌堆／下注堆／飄字定位共用）
+  const placedKeys = [];       // 已定案座位的關鍵元素盒，後定案的座位要避開
+  // 座位幾何預算（含多輪互相讓位）：第一輪依顯示順序逐一避讓；後續輪每座對「其他所有座位」的
+  // 關鍵盒重新避讓、只保留撞擊數變少的結果——9 人桌左右兩列上下座位互相擠壓時，靠後續輪才讓得出空間
+  const finalAnchor = new Map();
+  if (fw && fh) {
+    const items = ordered.map(({ p, displayIdx }) => {
+      const raw = seatPos(displayIdx, s.players.length, blood);
+      const mode = blood ? bloodSeatMode(raw) : null;
+      const dispName = p.name + (p.id === s.youId ? '（你）' : '');
+      const sz = blood ? bloodSizes()[mode] : normalSizes();
+      const opts = blood
+        ? { blood: true, mode, name: dispName, hasPill: !!(p.isTurn && s.phase === 'playing') }
+        : { blood: false, name: dispName, hasPill: false };
+      return { p, raw, sz, opts, res: null };
+    });
+    // 撞擊評分：撞保留區（橫幅／公共牌／底池）權重 ×3——空間不夠時寧可座位間輕讓，也不要壓到桌級資訊
+    const hitScore = (boxes, keyObs) => {
+      let sc = 0;
+      for (const b of [boxes.hp, boxes.name, boxes.pill]) {
+        if (!b) continue;
+        if (zoneObs.some(ob => rectHit(b, ob, ZONE_GAP))) sc += 3;
+        else if (keyObs.some(ob => rectHit(b, ob, ZONE_GAP))) sc += 1;
+      }
+      return sc;
+    };
+    const placed = [];
+    for (const it of items) {
+      it.res = resolveAnchor(it.raw.x / 100 * fw, it.raw.y / 100 * fh, it.sz, it.opts, zoneObs.concat(placed), fw, fh);
+      for (const kb of [it.res.boxes.hp, it.res.boxes.name, it.res.boxes.pill]) if (kb) placed.push(kb);
+    }
+    for (let round = 0; round < 3; round++) {
+      let improved = false;
+      for (const it of items) {
+        const others = [];
+        for (const o of items) if (o !== it) for (const kb of [o.res.boxes.hp, o.res.boxes.name, o.res.boxes.pill]) if (kb) others.push(kb);
+        const cur = hitScore(it.res.boxes, others);
+        if (cur === 0) continue;
+        const res2 = resolveAnchor(it.res.ax, it.res.ay, it.sz, it.opts, zoneObs.concat(others), fw, fh);
+        if (hitScore(res2.boxes, others) < cur) { it.res = res2; improved = true; }
+      }
+      if (!improved) break;
+    }
+    for (const it of items) finalAnchor.set(it.p.id, it.res);
+  }
   for (const { p, displayIdx } of ordered) {
     seenPids.add(p.id);
     let pos = seatPos(displayIdx, s.players.length, blood);
     let seatMode = null;
-    if (blood) {
-      seatMode = bloodSeatMode(pos);
-      pos = clampBloodAnchor(pos, seatMode); // 整組夾進畫面，不切邊
-      bloodGeom.set(p.id, { pos, mode: seatMode });
+    if (blood) seatMode = bloodSeatMode(pos);
+    if (fw && fh) {
+      // 錨點定案：夾進畫面＋避開保留區與已定案座位的血條／名字／倒數膠囊
+      let sz, opts;
+      const dispName = p.name + (p.id === s.youId ? '（你）' : '');
+      if (blood) {
+        sz = bloodSizes()[seatMode];
+        opts = { blood: true, mode: seatMode, name: dispName, hasPill: !!(p.isTurn && s.phase === 'playing') };
+      } else {
+        sz = normalSizes();
+        opts = { blood: false, name: dispName, hasPill: false };
+      }
+      const res = finalAnchor.get(p.id) || resolveAnchor(pos.x / 100 * fw, pos.y / 100 * fh, sz, opts, zoneObs.concat(placedKeys), fw, fh);
+      pos = { x: res.ax / fw * 100, y: res.ay / fh * 100 };
+      seatGeom.set(p.id, { ax: res.ax, ay: res.ay, boxes: res.boxes });
+      for (const kb of [res.boxes.hp, res.boxes.name, res.boxes.pill]) if (kb) placedKeys.push(kb);
+      lastGeom.seats[p.id] = res.boxes;
+      if (blood) headPos[p.id] = { x: res.boxes.charCx / fw * 100, y: (res.boxes.group.t - 22) / fh * 100 };
     }
+    if (blood) bloodGeom.set(p.id, { pos, mode: seatMode });
     lastPos[p.id] = pos;
     let R = seatNodes.get(p.id);
     if (!R || R.blood !== blood) {
@@ -568,7 +874,7 @@ function render() {
     const chipsText = '🪙 ' + p.chips;
     if (R.chips.textContent !== chipsText) R.chips.textContent = chipsText;
     let badges = '';
-    if (p.isDealer) badges += '🔘莊 ';
+    // 莊家改為桌上的實體莊家鈕（#dealerBtn，見 stacks 套用後），不再寫進名字／badges
     if (p.eliminated) badges += '💀出局';
     else if (p.allIn && p.inHand) badges += '🔥全下';
     else if (p.folded && p.inHand) badges += '棄牌';
@@ -614,45 +920,54 @@ function render() {
     // 下注籌碼堆：停在座位前方；血條模式位置延後到 stack 套用時依全桌座位幾何計算（避開所有人的角色＋牌），
     // 一般模式維持朝桌心內縮
     if (p.inHand && p.streetBet > 0 && s.phase === 'playing') {
-      const bp = blood ? pos : { x: pos.x + (50 - pos.x) * 0.38, y: pos.y + (46 - pos.y) * 0.38 };
       const amt = p.streetBet;
       desiredStacks.set('bet:' + p.id, {
-        sig: 'bet|' + amt, x: bp.x, y: bp.y, betPid: blood ? p.id : null,
+        sig: 'bet|' + amt, x: pos.x, y: pos.y, amt, betPid: blood ? p.id : null, normalBetPid: blood ? null : p.id,
         build(node) { node.innerHTML = chipStackHtml(amt) + `<div class="amt">${amt}</div>`; },
       });
     }
   }
   // 已離開玩家的座位節點清掉
   for (const [pid, R] of seatNodes) {
-    if (!seenPids.has(pid)) { R.root.remove(); seatNodes.delete(pid); delete prevHp[pid]; delete lastPos[pid]; }
+    if (!seenPids.has(pid)) { R.root.remove(); seatNodes.delete(pid); delete prevHp[pid]; delete lastPos[pid]; delete headPos[pid]; }
   }
-  // 血量變化飄字（扣血紅字／補血綠字）＋受傷反應
-  if (blood) {
-    for (const p of s.players) {
-      const prev = prevHp[p.id];
-      if (prev !== undefined && prev !== p.hp) {
-        const d = p.hp - prev;
-        if (d < 0) {
-          spawnFx(p.id, 'dmg', String(d));
-          if (d <= -12 || p.hp <= 0) bloodSplat(p.id); else setReaction(p.id, 'rx-hurt', 1400);
-        } else {
-          spawnFx(p.id, 'heal', '+' + d);
-        }
-      }
-      prevHp[p.id] = p.hp;
-    }
-  }
-
-  // 秀牌攤在桌面（贏家該側）
+  // 秀牌攤牌：專屬展示位置（從贏家座位朝 8 方向找空位，不撞保留區／任何座位組與關鍵元素）
   if (s.shownCards) {
     const win = s.players.find(p => p.id === s.shownCards.playerId);
     if (win) {
-      const wi = (s.players.indexOf(win) - myIdx + s.players.length) % s.players.length;
-      const pos = lastPos[win.id] || seatPos(wi, s.players.length, blood);
       const shown = s.shownCards;
+      let sx = null, sy = null;
+      const wg = seatGeom.get(win.id);
+      if (wg && fw && fh) {
+        const obs = zoneObs.slice();
+        for (const g2 of seatGeom.values()) {
+          obs.push(g2.boxes.main);
+          if (g2.boxes.hp) obs.push(g2.boxes.hp);
+          if (g2.boxes.name) obs.push(g2.boxes.name);
+        }
+        // 全桌頭頂飄字路徑（扣血數字／冷笑／補血都從頭頂升起）也列入障礙：秀牌堆不擋飄字、飄字也不壓秀牌
+        for (const p2 of s.players) {
+          const hp3 = headPos[p2.id];
+          if (hp3) {
+            const hx = hp3.x / 100 * fw, hy = hp3.y / 100 * fh;
+            obs.push({ l: hx - 35, r: hx + 35, t: hy - 61, b: hy + 21 });
+          }
+        }
+        const placed = placeShown(wg.ax, wg.ay, wg.boxes.main, obs, fw, fh);
+        if (placed) { sx = placed.x; sy = placed.y; shownRect = placed.rect; }
+      }
+      if (sx === null) { // 找不到空位時的備援：贏家朝桌心內縮（舊行為）
+        const pos = lastPos[win.id];
+        sx = pos.x + (50 - pos.x) * 0.55; sy = pos.y + (46 - pos.y) * 0.55;
+        if (fw && fh) {
+          const hf2 = shownHalf();
+          shownRect = { l: sx / 100 * fw - hf2.w, r: sx / 100 * fw + hf2.w, t: sy / 100 * fh - hf2.h, b: sy / 100 * fh + hf2.h };
+        }
+      }
+      lastGeom.shown = shownRect;
       desiredStacks.set('shown', {
         sig: 'shown|' + s.handNumber + '|' + shown.playerId + '|' + shown.cards.map(c => c.r + c.s).join(','),
-        x: pos.x + (50 - pos.x) * 0.55, y: pos.y + (46 - pos.y) * 0.55,
+        x: sx, y: sy,
         build(node) {
           node.innerHTML = '';
           const wrap = document.createElement('div');
@@ -666,23 +981,70 @@ function render() {
       });
     }
   }
-  // 血條模式：全桌「角色＋牌」包圍盒（px），下注堆定位時逐一避開
-  let bloodObstacles = null;
+  // 血量變化飄字（扣血紅字／補血綠字）＋受傷反應：從角色頭頂起飄，不壓到牌
   if (blood) {
-    const fw = felt.clientWidth, fh = felt.clientHeight;
-    if (fw && fh) {
-      bloodObstacles = [];
-      for (const g of bloodGeom.values()) {
-        const sz = bloodSizes()[g.mode];
-        const gx = g.pos.x / 100 * fw, gy = g.pos.y / 100 * fh;
-        bloodObstacles.push({ l: gx - sz.mainW / 2, r: gx + sz.mainW / 2, t: gy - sz.h / 2, b: gy - sz.h / 2 + sz.mainH });
+    for (const p of s.players) {
+      const prev = prevHp[p.id];
+      if (prev !== undefined && prev !== p.hp) {
+        const d = p.hp - prev;
+        if (d < 0) {
+          spawnFx(p.id, 'dmg', String(d), undefined, true);
+          if (d <= -12 || p.hp <= 0) bloodSplat(p.id); else setReaction(p.id, 'rx-hurt', 1400);
+        } else {
+          spawnFx(p.id, 'heal', '+' + d, undefined, true);
+        }
       }
+      prevHp[p.id] = p.hp;
+    }
+  }
+
+  // 下注堆障礙：全桌「角色＋牌」包圍盒＋各座關鍵元素（血條／名字／倒數膠囊）＋桌級資訊保留區（橫幅／公共牌／底池列）
+  let bloodObstacles = null;
+  let normalObs = null;
+  if (fw && fh) {
+    bloodObstacles = zoneObs.slice();
+    normalObs = zoneObs.slice();
+    for (const g2 of seatGeom.values()) {
+      bloodObstacles.push(g2.boxes.main);
+      for (const kb of [g2.boxes.hp, g2.boxes.name, g2.boxes.pill]) if (kb) bloodObstacles.push(kb);
+      normalObs.push(g2.boxes.group);
+    }
+    if (shownRect) { bloodObstacles.push(shownRect); normalObs.push(shownRect); }
+  }
+  // 莊家鈕：桌上的實體圓鈕，落在莊家座位朝桌心前方的桌面上（不再寫在名字／badges 裡）。
+  // 在下注堆定案「之前」先占位：鈕小、家只有一個，讓它先挑莊家正前方的自然位，下注堆再繞開它；
+  // 避讓含保留區＋全桌座位組／主盒／血條／名字／倒數膠囊。莊家每手輪換，鈕跟著新莊家的座位走。
+  {
+    const db = $('dealerBtn');
+    const dealer = s.players.find(p => p.isDealer);
+    const dg = dealer ? seatGeom.get(dealer.id) : null;
+    lastGeom.dealer = null;
+    if (dealer && dg && fw && fh) {
+      let ux = fw * 0.5 - dg.ax, uy = fh * 0.46 - dg.ay;
+      const dl = Math.hypot(ux, uy) || 1; ux /= dl; uy /= dl;
+      const obs = zoneObs.slice();
+      for (const g2 of seatGeom.values()) {
+        obs.push(g2.boxes.group, g2.boxes.main);
+        for (const kb of [g2.boxes.hp, g2.boxes.name, g2.boxes.pill]) if (kb) obs.push(kb);
+      }
+      if (shownRect) obs.push(shownRect);
+      const pt = placeBetBox(dg.ax, dg.ay, ux, uy, { w: 14, h: 14 }, dg.boxes.group, obs, fw, fh);
+      db.classList.remove('hidden');
+      const sx = (pt.x / fw * 100) + '%', sy = (pt.y / fh * 100) + '%';
+      if (db.style.left !== sx) db.style.left = sx;
+      if (db.style.top !== sy) db.style.top = sy;
+      lastGeom.dealer = { l: pt.x - 14, r: pt.x + 14, t: pt.y - 14, b: pt.y + 14 };
+      if (bloodObstacles) bloodObstacles.push(lastGeom.dealer); // 下注堆定案時繞開莊家鈕
+      if (normalObs) normalObs.push(lastGeom.dealer);
+    } else {
+      db.classList.add('hidden');
     }
   }
   // 籌碼堆／秀牌堆節點重用：簽名沒變就不重建內容（裡面的牌不重播進場動畫）
   for (const [key, S] of stackNodes) {
     if (!desiredStacks.has(key)) { S.node.remove(); stackNodes.delete(key); }
   }
+  const placedBetBoxes = []; // 本輪已定案的下注堆盒（下注堆彼此、莊家鈕都要避開）
   for (const [key, d] of desiredStacks) {
     let S = stackNodes.get(key);
     if (!S) {
@@ -692,20 +1054,34 @@ function render() {
       S = { node, sig: null };
       stackNodes.set(key, S);
     }
-    if (d.betPid) { // 血條模式下注堆：依全桌幾何即時算位置（避開所有座位的角色＋牌）
+    if (d.betPid) { // 血條模式下注堆：依全桌幾何即時算位置（避開所有座位的角色＋牌、關鍵元素與保留區）
       const g = bloodGeom.get(d.betPid);
-      if (g) { const bp = bloodBetPos(g.pos, g.mode, bloodObstacles); d.x = bp.x; d.y = bp.y; }
+      if (g) {
+        const bp = bloodBetPos(g.pos, g.mode, bloodObstacles ? bloodObstacles.concat(placedBetBoxes) : null, d.amt);
+        d.x = bp.x; d.y = bp.y; d.hw = bp.hw; d.hh = bp.hh;
+      }
+    } else if (d.normalBetPid && normalObs) { // 一般模式下注堆：同樣避開保留區與座位組
+      const sg = seatGeom.get(d.normalBetPid);
+      const bp = normalBetPos({ x: d.x, y: d.y }, sg ? sg.boxes.group : null, normalObs.concat(placedBetBoxes), fw, fh, d.amt);
+      d.x = bp.x; d.y = bp.y; d.hw = bp.hw; d.hh = bp.hh;
     }
     const sx = d.x + '%', sy = d.y + '%';
     if (S.node.style.left !== sx) S.node.style.left = sx;
     if (S.node.style.top !== sy) S.node.style.top = sy;
     if (S.sig !== d.sig) { d.build(S.node); S.sig = d.sig; }
+    if (fw && fh) { // 記錄籌碼堆盒供重疊量測（依金額分級的真實盒；秀牌堆用專屬尺寸）
+      const half = key === 'shown' ? shownHalf() : (d.hw ? { w: d.hw, h: d.hh } : betHalf(d.amt || 0));
+      const box = { l: d.x / 100 * fw - half.w, r: d.x / 100 * fw + half.w, t: d.y / 100 * fh - half.h, b: d.y / 100 * fh + half.h };
+      lastGeom.stacks[key] = box;
+      if (key.startsWith('bet:')) placedBetBoxes.push(box); // 後定案的下注堆／莊家鈕要避開先定案的堆
+    }
   }
 
-  // 中央：底池與公共牌
+  // 中央：公共牌在上、底池列固定在其正下方（無底池時整列隱藏，版面不跳動到座位區）
   if (potSig !== s.pot) { potSig = s.pot; $('potVisual').innerHTML = s.pot > 0 ? chipStackHtml(s.pot) : ''; }
   $('potLabel').textContent = s.pot > 0 ? `底池 ${s.pot}` : '';
   $('potsLabel').textContent = s.pots && s.pots.length > 1 ? s.pots.map(p => `${p.label} ${p.amount}`).join(' ・ ') : '';
+  $('potRow').style.display = s.pot > 0 ? 'flex' : 'none';
   // 公共牌逐張比對身份（手號＋位置＋牌面）：未變的節點保留，只有新開的牌才播一次進場動畫
   const boardEl = $('board');
   while (boardNodes.length > s.board.length) boardNodes.pop().node.remove();
@@ -718,11 +1094,7 @@ function render() {
     if (cur) { cur.node.replaceWith(node); boardNodes[i] = { key, node }; }
     else { boardEl.appendChild(node); boardNodes[i] = { key, node }; }
   });
-  const streetName = { preflop: '翻牌前', flop: '翻牌圈', turn: '轉牌圈', river: '河牌圈', showdown: '攤牌' }[s.street] || '';
-  $('phaseMsg').textContent =
-    s.phase === 'showWindow' ? '秀牌決定時間…' :
-    s.phase === 'handEnd' ? (s.lastResult ? s.lastResult.text : '') :
-    s.phase === 'playing' ? `第 ${s.handNumber} 手 ・ ${streetName}` : '';
+  $('phaseMsg').textContent = phaseTextFor(s);
 
   // 底池飛向贏家動畫
   if ((s.phase === 'handEnd' || s.phase === 'showWindow') && lastPhase === 'playing' && s.lastResult && s.lastResult.winnerId) {
@@ -793,10 +1165,10 @@ function render() {
           const bluffer = s.players.find(p => p.name === bluff[2]);
           if (victim) {
             angerLv[victim.id] = Math.min(3, bluff[4] ? Number(bluff[4]) : (angerLv[victim.id] || 0) + 1);
-            if (angerLv[victim.id] >= 2) { spawnFx(victim.id, 'smoke', '💨', -14); spawnFx(victim.id, 'smoke', '💢', 16); }
+            if (angerLv[victim.id] >= 2) { spawnFx(victim.id, 'smoke', '💨', -14, true); spawnFx(victim.id, 'smoke', '💢', 16, true); }
             if (angerLv[victim.id] >= 3) bloodSplat(victim.id);
           }
-          if (bluffer) spawnFx(bluffer.id, 'smirk', '😏');
+          if (bluffer) spawnFx(bluffer.id, 'smirk', '😏', undefined, true);
         }
       }
       else if (/全下/.test(text)) {
@@ -811,7 +1183,7 @@ function render() {
       else if (/小盲|大盲/.test(text)) { sfx.chips(); }
       else if (/秀/.test(text) && s.phase !== 'playing') {
         sfx.swish();
-        if (live && actor && /秀出|普通秀牌/.test(text)) spawnFx(actor.id, 'smirk', '😏');
+        if (live && actor && /秀出|普通秀牌/.test(text)) spawnFx(actor.id, 'smirk', '😏', undefined, true);
       }
     }
     lastLogLen = s.log.length;

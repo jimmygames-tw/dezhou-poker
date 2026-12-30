@@ -41,10 +41,15 @@ input, select { min-height: 48px; font-size: 16px; border-radius: 10px; border: 
 #hostBar button { flex: 1; }
 
 #felt { position: relative; height: 62vh; min-height: 430px; background: radial-gradient(ellipse at center, #177a4c 0%, #0d5c38 55%, #08402a 100%); border: 10px solid #5b3a1e; border-radius: 46% / 38%; margin-top: 6px; overflow: hidden; }
-#center { position: absolute; left: 50%; top: 46%; transform: translate(-50%, -50%); width: 76%; text-align: center; z-index: 3; }
-#board { display: flex; gap: 5px; justify-content: center; min-height: 62px; margin-top: 6px; }
-#potLabel { font-weight: 800; font-size: 18px; text-shadow: 0 1px 3px #000; }
-#phaseMsg { margin-top: 6px; font-size: 14px; color: #fde68a; min-height: 20px; text-shadow: 0 1px 2px #000; }
+#center { position: absolute; left: 50%; top: 46%; transform: translate(-50%, -50%); width: 76%; text-align: center; z-index: 3; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+#board { display: flex; gap: 5px; justify-content: center; min-height: 62px; }
+/* 底池列：公共牌正下方一列，膠囊底襯托字，位置固定不漂移 */
+#potRow { display: flex; align-items: center; justify-content: center; gap: 8px; background: rgba(0,0,0,.48); border: 1px solid rgba(255,255,255,.16); border-radius: 999px; padding: 2px 14px; min-height: 36px; max-width: 100%; }
+#potLabel { font-weight: 800; font-size: 18px; text-shadow: 0 1px 3px #000; white-space: nowrap; }
+#potsLabel { white-space: nowrap; }
+/* 街次橫幅：固定在牌桌區最上方的一條膠囊，不隨中央堆疊漂移、不壓座位 */
+#phaseMsg { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 6; background: rgba(12,30,20,.8); border: 1px solid rgba(255,255,255,.25); color: #fde68a; font-size: 14px; font-weight: 700; line-height: 20px; padding: 4px 14px; border-radius: 999px; white-space: nowrap; text-shadow: 0 1px 2px #000; pointer-events: none; }
+#phaseMsg:empty { display: none; }
 
 .pcard { width: 44px; height: 62px; background: #fff; color: #111; border-radius: 6px; display: inline-flex; flex-direction: column; align-items: center; justify-content: center; font-weight: 800; font-size: 17px; box-shadow: 0 2px 5px rgba(0,0,0,.45); animation: dealIn .3s ease both; }
 .pcard.red { color: #dc2626; }
@@ -70,11 +75,14 @@ input, select { min-height: 48px; font-size: 16px; border-radius: 10px; border: 
 .hptext { font-size: 10px; color: #fecaca; }
 
 .betstack { position: absolute; z-index: 5; text-align: center; transform: translate(-50%, -50%); transition: all .45s ease; pointer-events: none; }
+/* 莊家鈕：桌上的實體圓鈕（白底黑字 D），由 app.js 依莊家座位前方桌面位置定位，不再顯示在名字／badges 裡 */
+.dealerbtn { position: absolute; z-index: 6; width: 26px; height: 26px; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #ffffff, #d1d5db); border: 2px solid #6b7280; color: #111827; font-size: 14px; font-weight: 800; display: flex; align-items: center; justify-content: center; transform: translate(-50%, -50%); box-shadow: 0 2px 5px rgba(0,0,0,.55), inset 0 -2px 3px rgba(0,0,0,.18); pointer-events: none; transition: all .45s ease; }
 .betstack .amt { font-size: 12px; font-weight: 700; color: #fff; text-shadow: 0 1px 3px #000; }
 .chipcol { display: inline-block; vertical-align: bottom; margin: 0 1px; }
 .chip { width: 26px; height: 7px; border-radius: 50%; margin-top: -2px; border: 2px dashed rgba(255,255,255,.75); box-shadow: 0 1px 2px rgba(0,0,0,.5); }
 .chip.c0 { background: #dc2626; } .chip.c1 { background: #2563eb; } .chip.c2 { background: #16a34a; } .chip.c3 { background: #111827; } .chip.c4 { background: #7c3aed; }
 #potVisual { min-height: 30px; transition: transform 1.3s ease; }
+#potRow #potVisual { min-height: 0; }
 #potVisual.fly { z-index: 9; }
 
 #showPrompt { background: rgba(0,0,0,.72); border: 2px solid #fbbf24; border-radius: 12px; padding: 10px; margin-top: 8px; }
@@ -113,8 +121,7 @@ input, select { min-height: 48px; font-size: 16px; border-radius: 10px; border: 
 
 /* ---------- 血條模式：酒館場景 ---------- */
 #felt.blood { background: url('assets/tavern.jpg') center 62% / cover no-repeat #2a1a0e; border: 8px solid #4a2e17; border-radius: 26px; }
-#felt.blood #center { top: 44%; }
-#felt.blood #phaseMsg, #felt.blood #potLabel { background: rgba(20,10,4,.45); border-radius: 999px; padding: 1px 12px; display: inline-block; }
+#felt.blood #center { top: 47.5%; } /* 血條座位較高，中央堆疊略下移，替上座位的名字讓出空間（與 computeZones 的 centerY 一致） */
 
 /* ---------- 座位：角色版 ---------- */
 .seat .avatar img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 8%; border-radius: 50%; display: block; }
@@ -153,6 +160,8 @@ input, select { min-height: 48px; font-size: 16px; border-radius: 10px; border: 
 
 /* 倒數小膠囊 */
 .timerpill { display: inline-block; margin-top: 3px; padding: 1px 10px; border-radius: 999px; background: rgba(0,0,0,.6); border: 1px solid rgba(255,255,255,.35); font-size: 11px; font-weight: 700; color: #fff; text-shadow: 0 1px 2px #000; }
+/* 倒數膠囊改掛座位左肩的浮動徽章：不再吊在名字下方撐長座位（9 人桌時會壓到下一座的血條），也不壓自己的血條與手牌 */
+.seat .timerpill { position: absolute; top: 18px; left: 2px; right: auto; z-index: 9; margin-top: 0; white-space: nowrap; }
 .timerpill.low { background: rgba(185,28,28,.85); animation: blink .5s infinite alternate; }
 
 /* ---------- 反應動畫 ---------- */
