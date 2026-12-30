@@ -51,7 +51,37 @@ const sfx = {
   swish() { noiseBurst(0.16, 0.14); },
   warn() { tone(880, 0.12, 'square', 0.12); tone(880, 0.12, 'square', 0.12, 0.18); },
   click() { tone(700, 0.05, 'sine', 0.08); },
+  allin() { // All-in 特殊音效：上揚掃頻＋重擊和弦
+    tone(180, 0.5, 'sawtooth', 0.12, 0, 720);
+    [392, 523, 659].forEach(f => tone(f, 0.4, 'triangle', 0.13, 0.35));
+    tone(70, 0.5, 'sine', 0.3, 0.35);
+    noiseBurst(0.25, 0.10);
+  },
 };
+/* ---------- 英文語音播報（SpeechSynthesis） ---------- */
+function say(text) {
+  if (muted) return;
+  try {
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'en-US'; u.rate = 1.05; u.pitch = text.includes('All in') ? 0.85 : 1;
+    u.volume = 1;
+    const v = speechSynthesis.getVoices().find(v => v.lang && v.lang.startsWith('en'));
+    if (v) u.voice = v;
+    speechSynthesis.cancel();
+    speechSynthesis.speak(u);
+  } catch { /* 無語音環境 */ }
+}
+function flashAllIn(player) {
+  const felt = $('felt');
+  let b = $('allinBanner');
+  if (!b) { b = document.createElement('div'); b.id = 'allinBanner'; felt.appendChild(b); }
+  b.textContent = '🔥 ALL IN 🔥';
+  b.classList.remove('show'); void b.offsetWidth; b.classList.add('show');
+  if (player) {
+    const seat = document.querySelector(`.seat[data-pid="${player.id}"]`);
+    if (seat) { seat.classList.remove('allinPulse'); void seat.offsetWidth; seat.classList.add('allinPulse'); }
+  }
+}
 document.addEventListener('pointerdown', ensureAudio, { once: false });
 
 /* ---------- API ---------- */
@@ -346,11 +376,20 @@ function render() {
   if (s.handNumber !== lastHand && s.phase === 'playing') { sfx.deal(); lastHand = s.handNumber; }
   if (s.street !== lastStreet && s.phase === 'playing') { if (lastStreet) sfx.deal(); lastStreet = s.street; }
   if (s.log.length > lastLogLen) {
-    const fresh = s.log.slice(lastLogLen).map(l => l.text).join(' ');
-    if (/跟注|加注|全下|小盲|大盲/.test(fresh) && !/超時/.test(fresh)) sfx.chips();
-    if (/讓牌/.test(fresh)) sfx.knock();
-    if (/棄牌/.test(fresh)) sfx.fold();
-    if (/秀/.test(fresh) && s.phase !== 'playing') sfx.swish();
+    const entries = s.log.slice(lastLogLen).map(l => l.text);
+    for (const text of entries) {
+      if (/全下/.test(text)) {
+        sfx.allin(); say('All in!');
+        const pl = s.players.find(p => text.startsWith(p.name));
+        flashAllIn(pl);
+      } else if (/加注/.test(text)) { sfx.chips(); say('Raise'); }
+      else if (/下注/.test(text)) { sfx.chips(); say('Bet'); }
+      else if (/跟注/.test(text)) { sfx.chips(); say('Call'); }
+      else if (/棄牌/.test(text)) { sfx.fold(); say('Fold'); }
+      else if (/讓牌/.test(text)) { sfx.knock(); }
+      else if (/小盲|大盲/.test(text)) { sfx.chips(); }
+      else if (/秀/.test(text) && s.phase !== 'playing') { sfx.swish(); }
+    }
     lastLogLen = s.log.length;
   }
   lastPhase = s.phase;
