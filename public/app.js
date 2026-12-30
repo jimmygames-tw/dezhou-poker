@@ -353,14 +353,14 @@ function rayExit(ax, ay, ux, uy, l, t, r, b) {
  * obstacles 為全桌各座位「角色＋牌」包圍盒（px），候選點若落進任一包圍盒（依下注堆半徑膨脹），沿射線推離 */
 /* 籌碼堆實際尺寸（依金額分級，與 chipStackHtml 相同邏輯）：小額注很小、全下才大。
  * 舊版一律用最大尺寸 116×54 避讓，在小桌布上根本找不到位置；改依金額算真實盒。 */
-function betHalf(amount) {
+function betHalf(amount, label) {
   const tiers = [20, 100, 300, 800, 2000, 5000];
   let lvl = tiers.findIndex(t => amount <= t);
   if (lvl < 0) lvl = tiers.length;
   const cols = Math.min(4, 1 + Math.floor(lvl / 2));
   const chipH = 7 + (1 + lvl) * 5; // 最高柱 2+lvl 顆，每顆淨高約 5px
-  const w = Math.max(cols * 28, textW(String(amount), 12)); // 金額標籤在 DOM 就是原始數字（.amt）
-  return { w: w / 2 + 2, h: (chipH + 15) / 2 + 2 };
+  const w = Math.max(cols * 28, textW(label || String(amount), 12) + 4); // 標籤＝行動＋金額全寬（大盲 20），在籌碼下方一列
+  return { w: w / 2 + 2, h: (chipH + 4 + 15) / 2 + 2 }; // 標籤列：margin-top 4 + 行高 15（與 .betstack .amt 的 CSS 一致）
 }
 /* 通用籌碼堆／莊家鈕落點搜尋：首選「座位朝桌心前方、退出自己主盒後」的位置；
  * 撞到障礙時依離首選點的距離由近到遠試：沿射線前進、左右橫移、斜向，
@@ -400,6 +400,19 @@ function placeBetBox(ax, ay, ux, uy, half, ownMain, obstacles, fw, fh) {
     const qy = Math.max(half.h + 2, Math.min(fh - half.h - 2, c.y));
     if (clearAt(qx, qy)) return { x: qx, y: qy };
   }
+  /* 候選全落空（9 人手機桌常見）→ 全桌網格掃描找離首選點最近的真正淨空點；
+   * 舊版直接掉進射線備援、被桌緣夾回障礙裡（2026-12-31 實測：下注堆壓到鄰座資訊列） */
+  {
+    let best = null, bestD = Infinity;
+    for (let gy = half.h + 2; gy <= fh - half.h - 2; gy += 12) {
+      for (let gx = half.w + 2; gx <= fw - half.w - 2; gx += 12) {
+        if (!clearAt(gx, gy)) continue;
+        const dd = Math.hypot(gx - P0.x, gy - P0.y);
+        if (dd < bestD) { bestD = dd; best = { x: gx, y: gy }; }
+      }
+    }
+    if (best) return best;
+  }
   // 備援：沿射線逐一推離障礙（舊行為，但拿掉 len*0.92 上限——那個上限會把已被推出底池列的堆又拉回列裡）
   let d = d0;
   for (let iter = 0; iter < 4; iter++) {
@@ -419,7 +432,7 @@ function placeBetBox(ax, ay, ux, uy, half, ownMain, obstacles, fw, fh) {
     y: Math.max(half.h + 2, Math.min(fh - half.h - 2, ay + uy * d)),
   };
 }
-function bloodBetPos(pos, mode, obstacles, amount) {
+function bloodBetPos(pos, mode, obstacles, amount, label) {
   const fw = $('felt').clientWidth, fh = $('felt').clientHeight;
   if (!fw || !fh) return { x: pos.x + (50 - pos.x) * 0.38, y: pos.y + (46 - pos.y) * 0.38, hw: 58, hh: 27 };
   const sz = bloodSizes()[mode];
@@ -427,7 +440,7 @@ function bloodBetPos(pos, mode, obstacles, amount) {
   const cx = fw * 0.5, cy = fh * 0.46;
   let ux = cx - ax, uy = cy - ay;
   const len = Math.hypot(ux, uy) || 1; ux /= len; uy /= len;
-  const half = betHalf(amount || 0);
+  const half = betHalf(amount || 0, label);
   const mainBox = { l: ax - sz.mainW / 2, r: ax + sz.mainW / 2, t: ay - sz.h / 2, b: ay - sz.h / 2 + sz.mainH };
   const pt = placeBetBox(ax, ay, ux, uy, half, mainBox, obstacles || [], fw, fh);
   return { x: pt.x / fw * 100, y: pt.y / fh * 100, hw: half.w, hh: half.h };
@@ -468,7 +481,10 @@ const NORMAL_SIZES = {
 };
 function normalSizes() { return window.innerWidth <= 480 ? NORMAL_SIZES.mobile : NORMAL_SIZES.desktop; }
 function seatHeff(sz, opts) { return opts.blood ? sz.h - PILL_H : sz.h; } // 倒數膠囊已改為座位右上角的浮動徽章（不佔直向高度），血條座位高度一律用不含膠囊的值
-/* 座位各元素盒：group=整組、main=角色＋牌、hp=血條、name=名字墨水盒、pill=倒數膠囊、charCx=角色欄中心 x */
+function infoWidthFor(p, dispName) { // 資訊列三行（名字／🪙 餘額／badges）的最大墨水寬＋餘裕，供 info 盒定寬
+  return Math.max(textW(dispName, 12), textW('🪙 ' + p.chips, 12), textW(p.lastAction || '', 11), textW('🔥全下', 11)) + 12;
+}
+/* 座位各元素盒：group=整組、main=角色＋牌、hp=血條、name=名字墨水盒、pill=倒數膠囊、info=資訊列整列（名字＋餘額＋badges）、charCx=角色欄中心 x */
 function seatBoxes(ax, ay, sz, opts) {
   const Heff = seatHeff(sz, opts);
   const g = { l: ax - sz.w / 2, r: ax + sz.w / 2, t: ay - Heff / 2, b: ay + Heff / 2 };
@@ -489,7 +505,12 @@ function seatBoxes(ax, ay, sz, opts) {
   const nameT = opts.blood ? g.t + sz.mainH + 2 : g.t + sz.nameOff;
   const name = { l: ax - nameW / 2, r: ax + nameW / 2, t: nameT, b: nameT + 15 };
   const pill = (opts.blood && opts.hasPill) ? { l: g.l + 2, r: g.l + 68, t: g.t + 18, b: g.t + 40 } : null; // 膠囊改掛座位左肩（浮動徽章）：在血條下方、牌的左方，不吊在名字下撐長座位、也不壓自己的血條／手牌
-  return { group: g, main, hp, name, pill, charCx };
+  /* 資訊列整列（名字＋餘額＋行動標籤 badges）：下注堆避讓要整列保護——只保護名字行時，
+   * 下注堆會壓到名字下方的餘額／「大盲 20」標籤行（2026-12-31 實測漏點）。
+   * 寬度用三行文字的實際墨水寬（opts.infoW），不用整組寬——9 人手機桌空間緊，整組寬會把可放堆的空地吃光。 */
+  const infoW = Math.min(sz.w, Math.max(nameW, opts.infoW || 0));
+  const info = opts.blood ? { l: ax - infoW / 2, r: ax + infoW / 2, t: name.t, b: g.b } : null;
+  return { group: g, main, hp, name, pill, info, charCx };
 }
 /* 錨點定案：先夾進畫面（整組不切邊），再逐一推離障礙（保留區＋已定案座位的關鍵元素） */
 function resolveAnchor(ax, ay, sz, opts, obstacles, fw, fh) {
@@ -567,12 +588,12 @@ function computeZones(s, fw, fh) {
   return { banner, board, pot };
 }
 /* 一般模式下注堆位置：與血條模式共用 placeBetBox 搜尋（避保留區＋座位組，依金額算真實盒） */
-function normalBetPos(pos, ownBox, obstacles, fw, fh, amount) {
+function normalBetPos(pos, ownBox, obstacles, fw, fh, amount, label) {
   const ax = pos.x / 100 * fw, ay = pos.y / 100 * fh;
   const cx = fw * 0.5, cy = fh * 0.46;
   let ux = cx - ax, uy = cy - ay;
   const len = Math.hypot(ux, uy) || 1; ux /= len; uy /= len;
-  const half = betHalf(amount || 0);
+  const half = betHalf(amount || 0, label);
   const pt = placeBetBox(ax, ay, ux, uy, half, ownBox || null, obstacles || [], fw, fh);
   return { x: pt.x / fw * 100, y: pt.y / fh * 100, hw: half.w, hh: half.h };
 }
@@ -775,7 +796,7 @@ function render() {
       const dispName = p.name + (p.id === s.youId ? '（你）' : '');
       const sz = blood ? bloodSizes()[mode] : normalSizes();
       const opts = blood
-        ? { blood: true, mode, name: dispName, hasPill: !!(p.isTurn && s.phase === 'playing') }
+        ? { blood: true, mode, name: dispName, hasPill: !!(p.isTurn && s.phase === 'playing'), infoW: infoWidthFor(p, dispName) }
         : { blood: false, name: dispName, hasPill: false };
       return { p, raw, sz, opts, res: null };
     });
@@ -819,7 +840,7 @@ function render() {
       const dispName = p.name + (p.id === s.youId ? '（你）' : '');
       if (blood) {
         sz = bloodSizes()[seatMode];
-        opts = { blood: true, mode: seatMode, name: dispName, hasPill: !!(p.isTurn && s.phase === 'playing') };
+        opts = { blood: true, mode: seatMode, name: dispName, hasPill: !!(p.isTurn && s.phase === 'playing'), infoW: infoWidthFor(p, dispName) };
       } else {
         sz = normalSizes();
         opts = { blood: false, name: dispName, hasPill: false };
@@ -878,7 +899,8 @@ function render() {
     if (p.eliminated) badges += '💀出局';
     else if (p.allIn && p.inHand) badges += '🔥全下';
     else if (p.folded && p.inHand) badges += '棄牌';
-    else if (p.lastAction && p.inHand) badges += p.lastAction;
+    else if (p.lastAction && p.inHand && !(p.streetBet > 0 && s.phase === 'playing')) badges += p.lastAction;
+    // 本街下注堆顯示中時，行動＋金額標籤由下注堆自己承載（籌碼下方那一列），badges 不重複、金額只出現一次
     if (R.badges.textContent !== badges) R.badges.textContent = badges;
     // 倒數膠囊：只改文字／class，不重建節點
     const isTurn = p.isTurn && s.phase === 'playing';
@@ -921,9 +943,13 @@ function render() {
     // 一般模式維持朝桌心內縮
     if (p.inHand && p.streetBet > 0 && s.phase === 'playing') {
       const amt = p.streetBet;
+      // 標籤＝本街行動＋金額（大盲 20／跟注 50／加注 200…，取自 lastAction）：固定排在籌碼下方一列，
+      // 金額只在標籤裡出現一次，不再另印一顆裸數字；lastAction 不含本街注額時退回純數字。
+      const la = p.lastAction || '';
+      const label = la.includes(String(amt)) ? la : String(amt);
       desiredStacks.set('bet:' + p.id, {
-        sig: 'bet|' + amt, x: pos.x, y: pos.y, amt, betPid: blood ? p.id : null, normalBetPid: blood ? null : p.id,
-        build(node) { node.innerHTML = chipStackHtml(amt) + `<div class="amt">${amt}</div>`; },
+        sig: 'bet|' + amt + '|' + label, x: pos.x, y: pos.y, amt, label, betPid: blood ? p.id : null, normalBetPid: blood ? null : p.id,
+        build(node) { node.innerHTML = chipStackHtml(amt) + `<div class="amt">${label}</div>`; },
       });
     }
   }
@@ -944,6 +970,7 @@ function render() {
           obs.push(g2.boxes.main);
           if (g2.boxes.hp) obs.push(g2.boxes.hp);
           if (g2.boxes.name) obs.push(g2.boxes.name);
+          if (g2.boxes.info) obs.push(g2.boxes.info);
         }
         // 全桌頭頂飄字路徑（扣血數字／冷笑／補血都從頭頂升起）也列入障礙：秀牌堆不擋飄字、飄字也不壓秀牌
         for (const p2 of s.players) {
@@ -1006,7 +1033,7 @@ function render() {
     normalObs = zoneObs.slice();
     for (const g2 of seatGeom.values()) {
       bloodObstacles.push(g2.boxes.main);
-      for (const kb of [g2.boxes.hp, g2.boxes.name, g2.boxes.pill]) if (kb) bloodObstacles.push(kb);
+      for (const kb of [g2.boxes.hp, g2.boxes.name, g2.boxes.pill, g2.boxes.info]) if (kb) bloodObstacles.push(kb);
       normalObs.push(g2.boxes.group);
     }
     if (shownRect) { bloodObstacles.push(shownRect); normalObs.push(shownRect); }
@@ -1057,12 +1084,12 @@ function render() {
     if (d.betPid) { // 血條模式下注堆：依全桌幾何即時算位置（避開所有座位的角色＋牌、關鍵元素與保留區）
       const g = bloodGeom.get(d.betPid);
       if (g) {
-        const bp = bloodBetPos(g.pos, g.mode, bloodObstacles ? bloodObstacles.concat(placedBetBoxes) : null, d.amt);
+        const bp = bloodBetPos(g.pos, g.mode, bloodObstacles ? bloodObstacles.concat(placedBetBoxes) : null, d.amt, d.label);
         d.x = bp.x; d.y = bp.y; d.hw = bp.hw; d.hh = bp.hh;
       }
     } else if (d.normalBetPid && normalObs) { // 一般模式下注堆：同樣避開保留區與座位組
       const sg = seatGeom.get(d.normalBetPid);
-      const bp = normalBetPos({ x: d.x, y: d.y }, sg ? sg.boxes.group : null, normalObs.concat(placedBetBoxes), fw, fh, d.amt);
+      const bp = normalBetPos({ x: d.x, y: d.y }, sg ? sg.boxes.group : null, normalObs.concat(placedBetBoxes), fw, fh, d.amt, d.label);
       d.x = bp.x; d.y = bp.y; d.hw = bp.hw; d.hh = bp.hh;
     }
     const sx = d.x + '%', sy = d.y + '%';
@@ -1070,7 +1097,7 @@ function render() {
     if (S.node.style.top !== sy) S.node.style.top = sy;
     if (S.sig !== d.sig) { d.build(S.node); S.sig = d.sig; }
     if (fw && fh) { // 記錄籌碼堆盒供重疊量測（依金額分級的真實盒；秀牌堆用專屬尺寸）
-      const half = key === 'shown' ? shownHalf() : (d.hw ? { w: d.hw, h: d.hh } : betHalf(d.amt || 0));
+      const half = key === 'shown' ? shownHalf() : (d.hw ? { w: d.hw, h: d.hh } : betHalf(d.amt || 0, d.label));
       const box = { l: d.x / 100 * fw - half.w, r: d.x / 100 * fw + half.w, t: d.y / 100 * fh - half.h, b: d.y / 100 * fh + half.h };
       lastGeom.stacks[key] = box;
       if (key.startsWith('bet:')) placedBetBoxes.push(box); // 後定案的下注堆／莊家鈕要避開先定案的堆
