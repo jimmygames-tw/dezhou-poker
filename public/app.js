@@ -195,6 +195,7 @@ $('btnJoin').onclick = async () => {
 /* ---------- 牌桌 ---------- */
 function inviteUrl() { return location.origin + location.pathname + '?room=' + session.roomCode; }
 function enterTable() {
+  resetRenderCaches();
   $('lobby').classList.add('hidden');
   $('table').classList.remove('hidden');
   $('roomCodeLabel').textContent = session.roomCode;
@@ -222,6 +223,7 @@ async function poll() {
   }
 }
 function leaveToLobby(msg) {
+  resetRenderCaches();
   session = null; localStorage.removeItem('poker-session');
   $('table').classList.add('hidden');
   $('lobby').classList.remove('hidden');
@@ -327,15 +329,147 @@ function seatPos(idx, total, blood) {
   return { x, y };
 }
 
+/* ---------- 血條模式座位版面：角色站牌左邊、邊緣座位站牌上方、下注區淨空 ---------- */
+/* 尺寸估算表（與 style.css 的 mode 規則對應，略加餘裕）：w/h=整組寬高、mainW/mainH=角色＋牌（.mainrow）寬高 */
+const BLOOD_SIZES = {
+  desktop: { side: { w: 182, h: 184, mainW: 182, mainH: 112 }, above: { w: 132, h: 236, mainW: 132, mainH: 168 } },
+  mobile: { side: { w: 170, h: 180, mainW: 170, mainH: 102 }, above: { w: 116, h: 220, mainW: 116, mainH: 152 } },
+};
+function bloodSizes() { return window.innerWidth <= 480 ? BLOOD_SIZES.mobile : BLOOD_SIZES.desktop; }
+/* 最左／最右座位：角色站左邊會超出畫面 → 改站牌上方（above）；其餘角色站牌左邊（side） */
+function bloodSeatMode(pos) { return (pos.x < 26 || pos.x > 74) ? 'above' : 'side'; }
+/* 以實際桌布尺寸把座位錨點夾進畫面，整組（角色＋牌＋資訊）不切邊 */
+function clampBloodAnchor(pos, mode) {
+  const fw = $('felt').clientWidth, fh = $('felt').clientHeight;
+  if (!fw || !fh) return pos;
+  const sz = bloodSizes()[mode];
+  let px = pos.x / 100 * fw, py = pos.y / 100 * fh;
+  px = Math.max(sz.w / 2 + 4, Math.min(fw - sz.w / 2 - 4, px));
+  py = Math.max(sz.h / 2 + 4, Math.min(fh - sz.h / 2 - 4, py));
+  return { x: px / fw * 100, y: py / fh * 100 };
+}
+/* 射線離開 bbox 的距離（slab 法）：供下注堆定位，保證下注堆不覆蓋角色＋牌 */
+function rayExit(ax, ay, ux, uy, l, t, r, b) {
+  let tmin = -Infinity, tmax = Infinity;
+  if (Math.abs(ux) < 1e-6) { if (ax < l || ax > r) return null; }
+  else { const ta = (l - ax) / ux, tb = (r - ax) / ux; tmin = Math.max(tmin, Math.min(ta, tb)); tmax = Math.min(tmax, Math.max(ta, tb)); }
+  if (Math.abs(uy) < 1e-6) { if (ay < t || ay > b) return null; }
+  else { const ta = (t - ay) / uy, tb = (b - ay) / uy; tmin = Math.max(tmin, Math.min(ta, tb)); tmax = Math.min(tmax, Math.max(ta, tb)); }
+  if (tmax < Math.max(tmin, 0)) return null;
+  return Math.max(tmax, 0);
+}
+/* 下注籌碼堆位置（血條模式）：沿座位→桌心射線，放在角色＋牌範圍之外、留 8px 間隔，下注動線淨空；
+ * obstacles 為全桌各座位「角色＋牌」包圍盒（px），候選點若落進任一包圍盒（依下注堆半徑膨脹），沿射線推離 */
+function bloodBetPos(pos, mode, obstacles) {
+  const fw = $('felt').clientWidth, fh = $('felt').clientHeight;
+  if (!fw || !fh) return { x: pos.x + (50 - pos.x) * 0.38, y: pos.y + (46 - pos.y) * 0.38 };
+  const sz = bloodSizes()[mode];
+  const ax = pos.x / 100 * fw, ay = pos.y / 100 * fh;
+  const cx = fw * 0.5, cy = fh * 0.46;
+  const dx = cx - ax, dy = cy - ay;
+  const len = Math.hypot(dx, dy) || 1;
+  const ux = dx / len, uy = dy / len;
+  const L = ax - sz.mainW / 2, Rr = ax + sz.mainW / 2, T = ay - sz.h / 2, B = T + sz.mainH;
+  const tExit = rayExit(ax, ay, ux, uy, L, T, Rr, B);
+  const support = Math.abs(ux) * 58 + Math.abs(uy) * 27; // 下注堆最寬約 112×50 的半徑投影＋餘裕
+  let d = (tExit == null ? len * 0.42 : tExit + support + 8);
+  if (obstacles) {
+    for (let iter = 0; iter < 3; iter++) {
+      const bx = ax + ux * d, by = ay + uy * d;
+      let pushed = false;
+      for (const ob of obstacles) {
+        const oL = ob.l - 58, oR = ob.r + 58, oT = ob.t - 27, oB = ob.b + 27;
+        if (bx > oL && bx < oR && by > oT && by < oB) {
+          const tOut = rayExit(ax, ay, ux, uy, oL, oT, oR, oB);
+          if (tOut != null && tOut + 2 > d) { d = tOut + 2; pushed = true; }
+        }
+      }
+      if (!pushed) break;
+    }
+  }
+  d = Math.min(d, len * 0.92);
+  let bx = ax + ux * d, by = ay + uy * d;
+  bx = Math.max(60, Math.min(fw - 60, bx));
+  by = Math.max(29, Math.min(fh - 29, by));
+  return { x: bx / fw * 100, y: by / fh * 100 };
+}
+
 /* ---------- 反應與飄字（由狀態差異與紀錄驅動，全桌同步看到） ---------- */
 const prevHp = {};      // pid -> 上次血量（算扣血／補血飄字）
 const angerLv = {};     // pid -> 怒氣層數（被炸唬累積，新一手遞減）
 const reactions = {};   // pid -> {cls, until} 短暫反應姿勢
 const lastPos = {};     // pid -> 目前顯示座標（飄字定位用）
+const RX_CLASSES = ['rx-bet', 'rx-raise', 'rx-call', 'rx-win', 'rx-hurt', 'rx-blood'];
+
+/* ---------- 渲染節點快取（有變化才更新，避免 poll 全量重建導致動畫重播閃爍） ---------- */
+const seatNodes = new Map();   // pid -> 座位節點與子元素 refs
+const stackNodes = new Map();  // 'bet:<pid>' | 'shown' -> {node, sig}
+let boardNodes = [];           // [{key, node}] 與 #board 子節點一一對應
+let potSig = null;             // 底池籌碼堆上次金額
+let logSig = null;             // 紀錄面板上次簽名
+let showSig = null;            // 秀牌提示上次簽名
+function charwrapOf(pid) {
+  const R = seatNodes.get(pid);
+  if (R && R.charwrap) return R.charwrap;
+  const seat = document.querySelector(`.seat[data-pid="${pid}"]`);
+  return seat ? seat.querySelector('.charwrap') : null;
+}
 function setReaction(pid, cls, dur) {
   reactions[pid] = { cls, until: Date.now() + dur };
-  const cw = document.querySelector(`.seat[data-pid="${pid}"] .charwrap`);
-  if (cw) { cw.classList.remove('rx-bet', 'rx-raise', 'rx-call', 'rx-win', 'rx-hurt', 'rx-blood'); void cw.offsetWidth; cw.classList.add(cls); }
+  const cw = charwrapOf(pid);
+  if (cw) { cw.classList.remove(...RX_CLASSES); void cw.offsetWidth; cw.classList.add(cls); }
+}
+/* 座位節點只建一次，之後靠 refs 逐欄位更新（見 render） */
+function buildSeat(p, blood) {
+  const seat = document.createElement('div');
+  seat.dataset.pid = p.id;
+  if (blood) {
+    // 角色＋牌一組（.mainrow）：side 模式角色在左、牌在右並排；above 模式角色在牌上方。
+    // 血條放在 .charcol 內，跟著角色走；名字／籌碼／badges 在 mainrow 下方。
+    seat.innerHTML = `
+      <div class="mainrow">
+        <div class="charcol">
+          <div class="hpwrap"><span class="hpheart">❤️</span><div class="hpbar"><div></div></div><span class="hpnum"></span></div>
+          <div class="charwrap"><img class="charimg" alt=""></div>
+        </div>
+        <div class="cards"></div>
+      </div>
+      <div class="nm"></div>
+      <div class="chips"></div>
+      <div class="badges"></div>
+    `;
+  } else {
+    seat.innerHTML = `
+      <div class="avatar"><img alt=""></div>
+      <div class="nm"></div>
+      <div class="chips"></div>
+      <div class="cards"></div>
+      <div class="badges"></div>
+    `;
+  }
+  const img = seat.querySelector('img');
+  img.src = `assets/chars/${charOf(p).key}.png`;
+  img.alt = charOf(p).name;
+  return {
+    root: seat, blood,
+    hpFill: seat.querySelector('.hpbar > div'),
+    hpNum: seat.querySelector('.hpnum'),
+    nm: seat.querySelector('.nm'),
+    chips: seat.querySelector('.chips'),
+    badges: seat.querySelector('.badges'),
+    cards: seat.querySelector('.cards'),
+    charwrap: seat.querySelector('.charwrap') || seat.querySelector('.avatar'),
+    img, pillEl: null, emoteEl: null, emote: undefined, cardsSig: null, cardsHand: null,
+  };
+}
+function resetRenderCaches() {
+  for (const R of seatNodes.values()) R.root.remove();
+  seatNodes.clear();
+  for (const S of stackNodes.values()) S.node.remove();
+  stackNodes.clear();
+  for (const B of boardNodes) B.node.remove();
+  boardNodes = [];
+  potSig = null; logSig = null; showSig = null;
 }
 function spawnFx(pid, cls, text, dx) {
   const pos = lastPos[pid];
@@ -345,12 +479,12 @@ function spawnFx(pid, cls, text, dx) {
   el.textContent = text;
   el.style.left = pos.x + '%'; el.style.top = pos.y + '%';
   if (dx !== undefined) el.style.setProperty('--dx', dx + 'px');
-  el.dataset.exp = Date.now() + 2000;
+  el.dataset.exp = Date.now() + 4400; // 配合秀牌結果停留 4 秒，飄字／特效節點活到停留結束前後
   $('felt').appendChild(el);
 }
 function bloodSplat(pid) {
   for (let i = 0; i < 5; i++) spawnFx(pid, 'blooddrop', '🩸', Math.round(Math.random() * 56 - 28));
-  setReaction(pid, 'rx-blood', 2600);
+  setReaction(pid, 'rx-blood', 3900); // 撐到秀牌結果停留（4 秒）接近結束
 }
 function coinRain(pid) {
   for (let i = 0; i < 8; i++) spawnFx(pid, 'coin', '🪙', Math.round(Math.random() * 64 - 32));
@@ -373,76 +507,124 @@ function render() {
   $('hostBar').classList.toggle('hidden', !s.isHost);
   $('btnRestart').classList.toggle('hidden', !(s.isHost && s.mode === 'blood' && s.phase === 'matchOver'));
 
-  // 座位（旋轉讓自己在下方）
+  // 座位（旋轉讓自己在下方）：節點依 pid 重用、逐欄位有變才寫入，
+  // 手牌以「手號＋牌面」簽名比對，沒變就不重建，dealIn 進場動畫只在新牌出現時播一次
   const seatsEl = $('seats');
-  seatsEl.innerHTML = '';
-  document.querySelectorAll('.betstack').forEach(el => el.remove());
   const myIdx = Math.max(0, s.players.findIndex(p => p.id === s.youId));
   const ordered = s.players.map((p, i) => ({ p, displayIdx: (i - myIdx + s.players.length) % s.players.length }));
   const felt = $('felt');
   const blood = s.mode === 'blood';
+  const seenPids = new Set();
+  const desiredStacks = new Map();
+  const bloodGeom = new Map(); // 血條模式：pid -> {pos, mode}，供下注堆避開全桌角色＋牌
   for (const { p, displayIdx } of ordered) {
-    const pos = seatPos(displayIdx, s.players.length, blood);
+    seenPids.add(p.id);
+    let pos = seatPos(displayIdx, s.players.length, blood);
+    let seatMode = null;
+    if (blood) {
+      seatMode = bloodSeatMode(pos);
+      pos = clampBloodAnchor(pos, seatMode); // 整組夾進畫面，不切邊
+      bloodGeom.set(p.id, { pos, mode: seatMode });
+    }
     lastPos[p.id] = pos;
-    const seat = document.createElement('div');
-    seat.className = 'seat' + (blood ? ' bloodseat' : '') + (p.id === s.youId ? ' me' : '') + (p.isTurn && s.phase === 'playing' ? ' turn' : '') + (p.folded && p.inHand ? ' folded' : '') + (p.eliminated ? ' eliminated' : '');
-    seat.style.left = pos.x + '%'; seat.style.top = pos.y + '%';
-    seat.dataset.pid = p.id;
+    let R = seatNodes.get(p.id);
+    if (!R || R.blood !== blood) {
+      if (R) R.root.remove();
+      R = buildSeat(p, blood);
+      seatNodes.set(p.id, R);
+      seatsEl.appendChild(R.root);
+    }
+    const seat = R.root;
+    const lx = pos.x + '%', ty = pos.y + '%';
+    if (seat.style.left !== lx) seat.style.left = lx;
+    if (seat.style.top !== ty) seat.style.top = ty;
+    let cls = 'seat' + (blood ? ' bloodseat mode-' + seatMode : '') + (p.id === s.youId ? ' me' : '') + (p.isTurn && s.phase === 'playing' ? ' turn' : '') + (p.folded && p.inHand ? ' folded' : '') + (p.eliminated ? ' eliminated' : '');
+    if (seat.classList.contains('allinPulse')) cls += ' allinPulse';
+    if (seat.className !== cls) seat.className = cls;
+    // 血條（血條模式）
+    if (blood) {
+      const w = Math.max(0, p.hp) + '%';
+      if (R.hpFill.style.width !== w) R.hpFill.style.width = w;
+      const hn = String(p.hp);
+      if (R.hpNum.textContent !== hn) R.hpNum.textContent = hn;
+    }
+    // 角色圖：src 沒變就不重設，避免圖片重載閃爍
+    const src = `assets/chars/${charOf(p).key}.png`;
+    if (R.img.getAttribute('src') !== src) { R.img.src = src; R.img.alt = charOf(p).name; }
+    // 表情泡泡：有變才建立／移除
+    if ((p.emote || null) !== R.emote) {
+      R.emote = p.emote || null;
+      if (R.emoteEl) { R.emoteEl.remove(); R.emoteEl = null; }
+      if (R.emote) {
+        const b = document.createElement('div');
+        b.className = 'emotebubble';
+        b.textContent = R.emote;
+        R.charwrap.appendChild(b);
+        R.emoteEl = b;
+      }
+    }
+    const nmText = p.name + (p.id === s.youId ? '（你）' : '');
+    if (R.nm.textContent !== nmText) R.nm.textContent = nmText;
+    const chipsText = '🪙 ' + p.chips;
+    if (R.chips.textContent !== chipsText) R.chips.textContent = chipsText;
     let badges = '';
     if (p.isDealer) badges += '🔘莊 ';
     if (p.eliminated) badges += '💀出局';
     else if (p.allIn && p.inHand) badges += '🔥全下';
     else if (p.folded && p.inHand) badges += '棄牌';
     else if (p.lastAction && p.inHand) badges += p.lastAction;
+    if (R.badges.textContent !== badges) R.badges.textContent = badges;
+    // 倒數膠囊：只改文字／class，不重建節點
     const isTurn = p.isTurn && s.phase === 'playing';
-    const low = isTurn && !p.isBot && s.turnMsLeft <= 10000;
-    const pill = isTurn ? `<div class="timerpill${low ? ' low' : ''}">${p.isBot ? '🤔 思考中' : '⏱ ' + Math.ceil(s.turnMsLeft / 1000) + ' 秒'}</div>` : '';
-    const emoteHtml = p.emote ? `<div class="emotebubble">${escapeHtml(p.emote)}</div>` : '';
-    if (blood) {
-      seat.innerHTML = `
-        <div class="hpwrap"><span class="hpheart">❤️</span><div class="hpbar"><div style="width:${Math.max(0, p.hp)}%"></div></div><span class="hpnum">${p.hp}</span></div>
-        <div class="charwrap"><img class="charimg" src="assets/chars/${charOf(p).key}.png" alt="${charOf(p).name}">${emoteHtml}</div>
-        <div class="cards"></div>
-        <div class="nm">${escapeHtml(p.name)}${p.id === s.youId ? '（你）' : ''}</div>
-        <div class="chips">🪙 ${p.chips}</div>
-        <div class="badges">${escapeHtml(badges)}</div>
-        ${pill}
-      `;
-    } else {
-      seat.innerHTML = `
-        <div class="avatar"><img src="assets/chars/${charOf(p).key}.png" alt="${charOf(p).name}">${emoteHtml}</div>
-        <div class="nm">${escapeHtml(p.name)}${p.id === s.youId ? '（你）' : ''}</div>
-        <div class="chips">🪙 ${p.chips}</div>
-        <div class="cards"></div>
-        <div class="badges">${escapeHtml(badges)}</div>
-        ${pill}
-      `;
-    }
-    // 反應／怒氣狀態套到角色身上
-    const cw = seat.querySelector('.charwrap');
-    if (cw) {
+    if (isTurn) {
+      const low = !p.isBot && s.turnMsLeft <= 10000;
+      const txt = p.isBot ? '🤔 思考中' : '⏱ ' + Math.ceil(s.turnMsLeft / 1000) + ' 秒';
+      if (!R.pillEl) { R.pillEl = document.createElement('div'); seat.appendChild(R.pillEl); }
+      const pcls = 'timerpill' + (low ? ' low' : '');
+      if (R.pillEl.className !== pcls) R.pillEl.className = pcls;
+      if (R.pillEl.textContent !== txt) R.pillEl.textContent = txt;
+    } else if (R.pillEl) { R.pillEl.remove(); R.pillEl = null; }
+    // 反應／怒氣狀態套到角色身上（toggle 同步，不重啟進行中的動畫）
+    const cw = R.charwrap;
+    if (cw && blood) {
       const lv = angerLv[p.id] || 0;
-      if (lv >= 2) cw.classList.add('anger2'); else if (lv >= 1) cw.classList.add('anger1');
+      cw.classList.toggle('anger1', lv === 1);
+      cw.classList.toggle('anger2', lv >= 2);
       const rx = reactions[p.id];
-      if (rx && rx.until > Date.now()) cw.classList.add(rx.cls);
+      const now = Date.now();
+      for (const c of RX_CLASSES) {
+        const want = !!(rx && rx.cls === c && rx.until > now);
+        if (cw.classList.contains(c) !== want) cw.classList.toggle(c, want);
+      }
     }
-    const cardsEl = seat.querySelector('.cards');
-    if (p.inHand) {
-      p.cards.forEach((c, ci) => {
-        const dealDelay = (s.handNumber !== lastHand) ? (displayIdx * 2 + ci) * 200 : 0;
-        cardsEl.appendChild(cardEl(c, true, dealDelay));
+    // 手牌：簽名（手號＋每張牌面／牌背）沒變就完全不碰節點
+    const cardsSig = p.inHand ? s.handNumber + '|' + p.cards.map(c => c ? c.r + c.s : 'B').join(',') : '';
+    if (cardsSig !== R.cardsSig) {
+      const newHand = R.cardsHand !== s.handNumber;
+      R.cards.innerHTML = '';
+      if (p.inHand) {
+        p.cards.forEach((c, ci) => {
+          const dealDelay = newHand ? (displayIdx * 2 + ci) * 200 : 0;
+          R.cards.appendChild(cardEl(c, true, dealDelay));
+        });
+      }
+      R.cardsSig = cardsSig;
+      R.cardsHand = s.handNumber;
+    }
+    // 下注籌碼堆：停在座位前方；血條模式位置延後到 stack 套用時依全桌座位幾何計算（避開所有人的角色＋牌），
+    // 一般模式維持朝桌心內縮
+    if (p.inHand && p.streetBet > 0 && s.phase === 'playing') {
+      const bp = blood ? pos : { x: pos.x + (50 - pos.x) * 0.38, y: pos.y + (46 - pos.y) * 0.38 };
+      const amt = p.streetBet;
+      desiredStacks.set('bet:' + p.id, {
+        sig: 'bet|' + amt, x: bp.x, y: bp.y, betPid: blood ? p.id : null,
+        build(node) { node.innerHTML = chipStackHtml(amt) + `<div class="amt">${amt}</div>`; },
       });
     }
-    seatsEl.appendChild(seat);
-    // 下注籌碼堆：停在座位前方（朝桌心方向內縮）
-    if (p.inHand && p.streetBet > 0 && s.phase === 'playing') {
-      const bx = pos.x + (50 - pos.x) * 0.38, by = pos.y + (46 - pos.y) * 0.38;
-      const bs = document.createElement('div');
-      bs.className = 'betstack';
-      bs.style.left = bx + '%'; bs.style.top = by + '%';
-      bs.innerHTML = chipStackHtml(p.streetBet) + `<div class="amt">${p.streetBet}</div>`;
-      felt.appendChild(bs);
-    }
+  }
+  // 已離開玩家的座位節點清掉
+  for (const [pid, R] of seatNodes) {
+    if (!seenPids.has(pid)) { R.root.remove(); seatNodes.delete(pid); delete prevHp[pid]; delete lastPos[pid]; }
   }
   // 血量變化飄字（扣血紅字／補血綠字）＋受傷反應
   if (blood) {
@@ -452,7 +634,7 @@ function render() {
         const d = p.hp - prev;
         if (d < 0) {
           spawnFx(p.id, 'dmg', String(d));
-          if (d <= -12 || p.hp <= 0) bloodSplat(p.id); else setReaction(p.id, 'rx-hurt', 650);
+          if (d <= -12 || p.hp <= 0) bloodSplat(p.id); else setReaction(p.id, 'rx-hurt', 1400);
         } else {
           spawnFx(p.id, 'heal', '+' + d);
         }
@@ -466,29 +648,76 @@ function render() {
     const win = s.players.find(p => p.id === s.shownCards.playerId);
     if (win) {
       const wi = (s.players.indexOf(win) - myIdx + s.players.length) % s.players.length;
-      const pos = seatPos(wi, s.players.length, blood);
-      const el = document.createElement('div');
-      el.className = 'betstack';
-      el.style.left = (pos.x + (50 - pos.x) * 0.55) + '%';
-      el.style.top = (pos.y + (46 - pos.y) * 0.55) + '%';
-      const wrap = document.createElement('div');
-      wrap.style.display = 'flex'; wrap.style.gap = '4px';
-      s.shownCards.cards.forEach(c => wrap.appendChild(cardEl(c, true)));
-      el.appendChild(wrap);
-      const lab = document.createElement('div');
-      lab.className = 'amt'; lab.textContent = win.name + ' 秀牌';
-      el.appendChild(lab);
-      felt.appendChild(el);
+      const pos = lastPos[win.id] || seatPos(wi, s.players.length, blood);
+      const shown = s.shownCards;
+      desiredStacks.set('shown', {
+        sig: 'shown|' + s.handNumber + '|' + shown.playerId + '|' + shown.cards.map(c => c.r + c.s).join(','),
+        x: pos.x + (50 - pos.x) * 0.55, y: pos.y + (46 - pos.y) * 0.55,
+        build(node) {
+          node.innerHTML = '';
+          const wrap = document.createElement('div');
+          wrap.style.display = 'flex'; wrap.style.gap = '4px';
+          shown.cards.forEach(c => wrap.appendChild(cardEl(c, true)));
+          node.appendChild(wrap);
+          const lab = document.createElement('div');
+          lab.className = 'amt'; lab.textContent = win.name + ' 秀牌';
+          node.appendChild(lab);
+        },
+      });
     }
+  }
+  // 血條模式：全桌「角色＋牌」包圍盒（px），下注堆定位時逐一避開
+  let bloodObstacles = null;
+  if (blood) {
+    const fw = felt.clientWidth, fh = felt.clientHeight;
+    if (fw && fh) {
+      bloodObstacles = [];
+      for (const g of bloodGeom.values()) {
+        const sz = bloodSizes()[g.mode];
+        const gx = g.pos.x / 100 * fw, gy = g.pos.y / 100 * fh;
+        bloodObstacles.push({ l: gx - sz.mainW / 2, r: gx + sz.mainW / 2, t: gy - sz.h / 2, b: gy - sz.h / 2 + sz.mainH });
+      }
+    }
+  }
+  // 籌碼堆／秀牌堆節點重用：簽名沒變就不重建內容（裡面的牌不重播進場動畫）
+  for (const [key, S] of stackNodes) {
+    if (!desiredStacks.has(key)) { S.node.remove(); stackNodes.delete(key); }
+  }
+  for (const [key, d] of desiredStacks) {
+    let S = stackNodes.get(key);
+    if (!S) {
+      const node = document.createElement('div');
+      node.className = 'betstack';
+      felt.appendChild(node);
+      S = { node, sig: null };
+      stackNodes.set(key, S);
+    }
+    if (d.betPid) { // 血條模式下注堆：依全桌幾何即時算位置（避開所有座位的角色＋牌）
+      const g = bloodGeom.get(d.betPid);
+      if (g) { const bp = bloodBetPos(g.pos, g.mode, bloodObstacles); d.x = bp.x; d.y = bp.y; }
+    }
+    const sx = d.x + '%', sy = d.y + '%';
+    if (S.node.style.left !== sx) S.node.style.left = sx;
+    if (S.node.style.top !== sy) S.node.style.top = sy;
+    if (S.sig !== d.sig) { d.build(S.node); S.sig = d.sig; }
   }
 
   // 中央：底池與公共牌
-  $('potVisual').innerHTML = s.pot > 0 ? chipStackHtml(s.pot) : '';
+  if (potSig !== s.pot) { potSig = s.pot; $('potVisual').innerHTML = s.pot > 0 ? chipStackHtml(s.pot) : ''; }
   $('potLabel').textContent = s.pot > 0 ? `底池 ${s.pot}` : '';
   $('potsLabel').textContent = s.pots && s.pots.length > 1 ? s.pots.map(p => `${p.label} ${p.amount}`).join(' ・ ') : '';
+  // 公共牌逐張比對身份（手號＋位置＋牌面）：未變的節點保留，只有新開的牌才播一次進場動畫
   const boardEl = $('board');
-  boardEl.innerHTML = '';
-  s.board.forEach((c, i) => boardEl.appendChild(cardEl(c, false, i * 220)));
+  while (boardNodes.length > s.board.length) boardNodes.pop().node.remove();
+  let newBoardCards = 0;
+  s.board.forEach((c, i) => {
+    const key = s.handNumber + ':' + i + ':' + c.r + c.s;
+    const cur = boardNodes[i];
+    if (cur && cur.key === key) return;
+    const node = cardEl(c, false, newBoardCards++ * 220);
+    if (cur) { cur.node.replaceWith(node); boardNodes[i] = { key, node }; }
+    else { boardEl.appendChild(node); boardNodes[i] = { key, node }; }
+  });
   const streetName = { preflop: '翻牌前', flop: '翻牌圈', turn: '轉牌圈', river: '河牌圈', showdown: '攤牌' }[s.street] || '';
   $('phaseMsg').textContent =
     s.phase === 'showWindow' ? '秀牌決定時間…' :
@@ -501,7 +730,7 @@ function render() {
     const wIdx = s.players.findIndex(p => p.id === s.lastResult.winnerId);
     if (wIdx >= 0) {
       const di = (wIdx - myIdx + s.players.length) % s.players.length;
-      const pos = seatPos(di, s.players.length, blood);
+      const pos = lastPos[s.lastResult.winnerId] || seatPos(di, s.players.length, blood);
       pv.style.transform = `translate(${(pos.x - 50) * 2.2}px, ${(pos.y - 46) * 2.2}px) scale(.4)`;
       pv.style.opacity = '0.3';
       setTimeout(() => { pv.style.transform = ''; pv.style.opacity = ''; }, 1450);
@@ -516,7 +745,9 @@ function render() {
     sp.classList.remove('hidden');
     const mine = s.pendingShow.winnerId === s.youId;
     const secs = Math.ceil(s.pendingShow.msLeft / 1000);
-    if (mine && !s.pendingShow.resolved) {
+    const sig = ['sw', s.pendingShow.winnerId, s.pendingShow.resolved ? 1 : 0, s.pendingShow.kind || '', secs, mine ? 1 : 0].join('|');
+    if (sig === showSig) { /* 內容沒變，不重建（按鈕不被 poll 打斷） */ }
+    else if (mine && !s.pendingShow.resolved) {
       const kind = s.pendingShow.kind;
       const kindText = kind === 'strong' ? '實力秀：對手各 -5 血' : kind === 'normal' ? '普通秀：選扣對手血或補自己血' : '炸唬秀：扣血更重（看離譜度與怒氣）';
       sp.innerHTML = `<div>你贏了這一手，要秀牌嗎？（${kindText}）剩 ${secs} 秒</div>
@@ -536,7 +767,8 @@ function render() {
     } else {
       sp.innerHTML = `<div>等贏家決定要不要秀牌…（剩 ${secs} 秒）</div>`;
     }
-  } else sp.classList.add('hidden');
+    showSig = sig;
+  } else { sp.classList.add('hidden'); showSig = null; }
 
   renderActions(s, me);
   renderLog(s);
@@ -631,6 +863,9 @@ function renderActions(s, me) {
 }
 
 function renderLog(s) {
+  const sig = [s.deckHash || '', s.revealedDeck || '', s.log.length, s.log.length ? s.log[s.log.length - 1].text : ''].join('|');
+  if (sig === logSig) return;
+  logSig = sig;
   const box = $('verifyBox');
   if (s.deckHash) {
     box.innerHTML = `本手牌序指紋（發牌前公佈）：<b>${s.deckHash.slice(0, 24)}…</b>` +
