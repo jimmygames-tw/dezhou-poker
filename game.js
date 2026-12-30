@@ -1,0 +1,756 @@
+'use strict';
+/*
+ * 德州撲克引擎（伺服器權威）
+ * - 洗牌：crypto 密碼學亂數 + Fisher-Yates
+ * - 每手發牌前公布整副牌序 SHA-256，結束後公布牌序供驗證
+ * - 電腦決策只讀自己的底牌 + 公共牌（程式層面不接觸他人底牌與未發牌序）
+ */
+const crypto = require('node:crypto');
+
+const RANKS = '23456789TJQKA';
+const SUITS = 'shdc';
+
+function fullDeck() {
+  const d = [];
+  for (const s of SUITS) for (let r = 2; r <= 14; r++) d.push({ r, s });
+  return d;
+}
+function cardCode(c) { return RANKS[c.r - 2] + c.s; }
+function deckString(deck) { return deck.map(cardCode).join(' '); }
+function hashDeckString(str) { return crypto.createHash('sha256').update(str).digest('hex'); }
+
+function cryptoShuffle(deck) {
+  const a = deck.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+/* ---------- 7 張牌力評估：回傳可比較分數陣列 [類別, tiebreak...] ---------- */
+function evaluate7(cards) {
+  const byRank = new Map();
+  const bySuit = new Map();
+  for (const c of cards) {
+    if (!byRank.has(c.r)) byRank.set(c.r, []);
+    byRank.get(c.r).push(c);
+    if (!bySuit.has(c.s)) bySuit.set(c.s, []);
+    bySuit.get(c.s).push(c);
+  }
+  let flushRanks = null;
+  for (const [, cs] of bySuit) if (cs.length >= 5) flushRanks = cs.map(c => c.r).sort((a, b) => b - a);
+  function straightHigh(rankList) {
+    const set = new Set(rankList);
+    if (set.has(14)) set.add(1);
+    const sorted = [...set].sort((a, b) => b - a);
+    for (let i = 0; i + 4 < sorted.length; i++) {
+      if (sorted[i] - sorted[i + 4] === 4) return sorted[i];
+    }
+    return 0;
+  }
+  const allRanks = cards.map(c => c.r);
+  if (flushRanks) {
+    const sh = straightHigh(flushRanks);
+    if (sh) return [8, sh];
+  }
+  const groups = [...byRank.entries()]
+    .map(([r, cs]) => ({ r, n: cs.length }))
+    .sort((a, b) => b.n - a.n || b.r - a.r);
+  if (groups[0].n === 4) {
+    const kicker = Math.max(...allRanks.filter(r => r !== groups[0].r));
+    return [7, groups[0].r, kicker];
+  }
+  if (groups[0].n === 3 && groups.length > 1 && groups[1].n >= 2) return [6, groups[0].r, groups[1].r];
+  if (flushRanks) return [5, ...flushRanks.slice(0, 5)];
+  const sh = straightHigh(allRanks);
+  if (sh) return [4, sh];
+  if (groups[0].n === 3) {
+    const kickers = allRanks.filter(r => r !== groups[0].r).sort((a, b) => b - a);
+    return [3, groups[0].r, ...kickers.slice(0, 2)];
+  }
+  const pairs = groups.filter(g => g.n === 2).map(g => g.r).sort((a, b) => b - a);
+  if (pairs.length >= 2) {
+    const kicker = Math.max(...allRanks.filter(r => r !== pairs[0] && r !== pairs[1]));
+    return [2, pairs[0], pairs[1], kicker];
+  }
+  if (pairs.length === 1) {
+    const kickers = allRanks.filter(r => r !== pairs[0]).sort((a, b) => b - a);
+    return [1, pairs[0], ...kickers.slice(0, 3)];
+  }
+  return [0, ...allRanks.slice().sort((a, b) => b - a).slice(0, 5)];
+}
+function compareScore(a, b) {
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const d = (a[i] || 0) - (b[i] || 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+const HAND_NAMES = ['高牌', '一對', '兩對', '三條', '順子', '同花', '葫蘆', '四條', '同花順'];
+
+/* ---------- 電腦用牌力估算（只用自己的牌 + 公共牌） ---------- */
+function preflopStrength(hole) {
+  // Chen 公式變體，正規化到約 0..1
+  const [a, b] = hole.map(c => c.r).sort((x, y) => y - x);
+  const base = r => (r === 14 ? 10 : r === 13 ? 8 : r === 12 ? 7 : r === 11 ? 6 : r / 2);
+  let score;
+  if (a === b) score = Math.max(5, base(a) * 2);
+  else {
+    score = base(a);
+    if (hole[0].s === hole[1].s) score += 2;
+    const gap = a - b - 1;
+    if (gap === 1) score -= 1;
+    else if (gap === 2) score -= 2;
+    else if (gap >= 3) score -= 4;
+    if (gap <= 1 && a < 12) score += 1; // 順子潛力
+  }
+  return Math.min(1, Math.max(0.05, score / 20));
+}
+function postflopStrength(hole, board) {
+  const cards = [...hole, ...board];
+  const score = evaluate7(cards);
+  const cat = score[0];
+  let s;
+  switch (cat) {
+    case 0: s = 0.10 + (score[1] - 2) / 12 * 0.12; break;
+    case 1: {
+      const pairRank = score[1];
+      const boardTop = Math.max(...board.map(c => c.r));
+      s = pairRank > boardTop ? 0.52 : pairRank === boardTop ? 0.42 : 0.30;
+      s += (score[2] - 2) / 12 * 0.05;
+      break;
+    }
+    case 2: s = 0.62; break;
+    case 3: s = 0.72; break;
+    case 4: s = 0.80; break;
+    case 5: s = 0.84; break;
+    case 6: s = 0.92; break;
+    default: s = 0.97;
+  }
+  // 聽牌加成（還沒成牌時）
+  if (cat <= 1 && board.length < 5) {
+    const suitCount = {};
+    for (const c of cards) suitCount[c.s] = (suitCount[c.s] || 0) + 1;
+    if (Object.values(suitCount).some(n => n === 4)) s += 0.13; // 同花聽
+    const uniq = [...new Set(cards.map(c => c.r))];
+    if (uniq.includes(14)) uniq.push(1);
+    uniq.sort((x, y) => x - y);
+    for (let i = 0; i + 3 < uniq.length; i++) {
+      if (uniq[i + 3] - uniq[i] === 3) { s += 0.09; break; } // 兩頭順聽
+      if (uniq[i + 3] - uniq[i] === 4) { s += 0.05; break; } // 卡順聽
+    }
+  }
+  return Math.min(0.99, s);
+}
+
+const PERSONALITIES = {
+  TAG: { label: '緊兇', raiseThresh: 0.60, callSlack: 0.90, bluff: 0.05, mistake: 0.06, aggro: 1.25 },
+  LAG: { label: '鬆兇', raiseThresh: 0.50, callSlack: 1.06, bluff: 0.13, mistake: 0.10, aggro: 1.35 },
+  TP:  { label: '緊弱', raiseThresh: 0.68, callSlack: 0.88, bluff: 0.02, mistake: 0.08, aggro: 0.70 },
+  LP:  { label: '鬆弱', raiseThresh: 0.64, callSlack: 1.16, bluff: 0.03, mistake: 0.12, aggro: 0.80 },
+};
+const PERSONALITY_KEYS = Object.keys(PERSONALITIES);
+
+/* 電腦決策：只傳入它自己的牌與公共牌資訊，結構上拿不到別人底牌 */
+function botDecide(view) {
+  // view: {hole, board, toCall, pot, currentBet, myStreetBet, myChips, bb, minRaiseTo, activeOpps, rng}
+  const P = PERSONALITIES[view.personality];
+  const rng = view.rng || Math.random;
+  const raw = view.board.length === 0 ? preflopStrength(view.hole) : postflopStrength(view.hole, view.board);
+  let eq = raw * (1 - 0.05 * Math.max(0, view.activeOpps - 1)); // 對手越多打折
+  eq += (rng() - 0.5) * 0.08; // 判斷噪音（人味）
+  eq = Math.min(0.99, Math.max(0.02, eq));
+  const pot = Math.max(view.pot, 1);
+  const toCall = view.toCall;
+  const maxTo = view.myStreetBet + view.myChips;
+
+  function raiseAction(frac) {
+    let target = Math.round(view.currentBet + Math.max(view.bb, pot * frac * P.aggro));
+    target = Math.min(target, maxTo);
+    if (target <= view.currentBet) return null;
+    if (target < view.minRaiseTo && target !== maxTo) target = Math.min(view.minRaiseTo, maxTo);
+    if (target <= view.currentBet) return null;
+    return { type: 'raise', raiseTo: target, eq };
+  }
+  // 隨機失誤：偶爾做次佳選擇
+  if (rng() < P.mistake) {
+    if (toCall > 0 && rng() < 0.6) return { type: 'call', eq };
+    if (toCall > 0) return { type: 'fold', eq };
+    return { type: 'check', eq };
+  }
+  if (toCall === 0) {
+    if (eq >= P.raiseThresh) { const r = raiseAction(0.6); if (r) return r; }
+    if (rng() < P.bluff) { const r = raiseAction(0.5); if (r) return r; }
+    return { type: 'check', eq };
+  }
+  const potOdds = toCall / (pot + toCall);
+  if (eq < potOdds * P.callSlack) return { type: 'fold', eq };
+  if (eq >= P.raiseThresh + 0.10) { const r = raiseAction(0.7); if (r) return r; }
+  if (rng() < P.bluff * 0.7 && eq < 0.3) { const r = raiseAction(0.8); if (r) return r; } // 加注詐唬
+  return { type: 'call', eq };
+}
+function botThinkMs(view) {
+  const rng = Math.random;
+  const raw = view.board.length === 0 ? preflopStrength(view.hole) : postflopStrength(view.hole, view.board);
+  const potOdds = view.toCall > 0 ? view.toCall / (Math.max(view.pot, 1) + view.toCall) : 0;
+  const hard = (view.toCall >= view.pot * 0.5 && view.toCall > 0) || Math.abs(raw - potOdds) < 0.09 || raw > 0.55 && view.toCall > view.bb * 4;
+  if (hard) return 6000 + rng() * 4000;         // 難題 6–10 秒
+  if (raw < 0.25 && view.toCall > 0) return 1000 + rng() * 1000; // 明顯棄牌 1–2 秒
+  return 1500 + rng() * 1500;                    // 一般 1.5–3 秒
+}
+
+let nextPlayerSeq = 1;
+
+class Game {
+  constructor(opts) {
+    this.mode = opts.mode === 'blood' ? 'blood' : 'normal';
+    this.minPlayers = Math.min(9, Math.max(2, opts.minPlayers || 2));
+    this.sb = opts.sb || 10;
+    this.bb = opts.bb || 20;
+    this.startChips = opts.startChips || this.bb * 50; // 50BB
+    this.players = []; // 座位順序
+    this.phase = 'waiting'; // waiting | playing | showWindow | handEnd | matchOver
+    this.street = null;
+    this.board = [];
+    this.deck = [];
+    this.deckHash = null;
+    this.revealedDeck = null;
+    this.handNumber = 0;
+    this.dealerId = null;
+    this.currentBet = 0;
+    this.lastRaiseSize = this.bb;
+    this.turnId = null;
+    this.turnDeadline = 0;
+    this.botActAt = 0;
+    this.phaseEndsAt = 0;
+    this.pendingShow = null;
+    this.lastResult = null;
+    this.shownCards = null; // {playerId, cards:[...]} 秀牌攤在桌面
+    this.anger = new Map(); // `${victimId}>${blufferId}` -> 0..3
+    this.log = [];
+    this.t = Date.now();
+    this.stats = { botDecisions: 0, botFolds: 0, botWins: 0, handsPlayed: 0 };
+  }
+
+  addLog(text) {
+    this.log.push({ at: this.t, text });
+    if (this.log.length > 80) this.log.shift();
+  }
+  addPlayer(name, isBot) {
+    if (this.players.length >= 9) return null;
+    const p = {
+      id: 'p' + (nextPlayerSeq++),
+      name: String(name || '玩家').slice(0, 12),
+      isBot: !!isBot,
+      personality: isBot ? PERSONALITY_KEYS[crypto.randomInt(0, PERSONALITY_KEYS.length)] : null,
+      chips: this.startChips,
+      hp: 100,
+      cards: [],
+      folded: true,
+      allIn: false,
+      inHand: false,
+      streetBet: 0,
+      committed: 0,
+      acted: false,
+      eliminated: false,
+      lastAction: '',
+      totalWins: 0,
+    };
+    this.players.push(p);
+    return p;
+  }
+  removePlayer(id) {
+    const p = this.players.find(x => x.id === id);
+    if (!p) return false;
+    if (this.phase === 'playing' && p.inHand && !p.folded) this.applyFold(p, '離桌');
+    this.players = this.players.filter(x => x.id !== id);
+    if (this.turnId === id) this.advanceAfterAction();
+    return true;
+  }
+  player(id) { return this.players.find(p => p.id === id); }
+  canPlay(p) { return !p.eliminated && p.chips > 0; }
+  activeInHand() { return this.players.filter(p => p.inHand && !p.folded); }
+
+  maybeStart() {
+    if (this.phase !== 'waiting' && this.phase !== 'handEnd') return;
+    if (this.phase === 'handEnd' && this.t < this.phaseEndsAt) return;
+    const seated = this.players.length;
+    const playable = this.players.filter(p => this.canPlay(p));
+    if (this.handNumber === 0 && seated < this.minPlayers) return;
+    if (playable.length < 2) {
+      if (this.mode === 'blood' && this.handNumber > 0 && playable.length === 1) {
+        this.phase = 'matchOver';
+        this.lastResult = { text: `🏆 ${playable[0].name} 成為最後存活者，贏下整場！` };
+        this.addLog(this.lastResult.text);
+      }
+      return;
+    }
+    this.startHand();
+  }
+
+  startHand() {
+    // 一般模式：歸零自動補碼
+    if (this.mode === 'normal') for (const p of this.players) if (p.chips <= 0) { p.chips = this.startChips; this.addLog(`${p.name} 籌碼歸零，自動補碼 ${this.startChips}`); }
+    const parts = this.players.filter(p => this.canPlay(p));
+    this.handNumber++;
+    this.stats.handsPlayed++;
+    this.deck = cryptoShuffle(fullDeck());
+    this.deckHash = hashDeckString(deckString(this.deck));
+    this.revealedDeck = null;
+    this.board = [];
+    this.shownCards = null;
+    this.pendingShow = null;
+    this.lastResult = null;
+    let di = 0;
+    // 發牌：逐位輪流兩圈（牌序即 deck 順序，無燒牌，方便驗證）
+    for (const p of this.players) { p.inHand = false; p.cards = []; p.folded = true; p.allIn = false; p.streetBet = 0; p.committed = 0; p.acted = false; p.lastAction = ''; }
+    for (const p of parts) { p.inHand = true; p.folded = false; }
+    for (let round = 0; round < 2; round++) for (const p of parts) p.cards.push(this.deck[di++]);
+    this.deckPos = di;
+    // 莊家輪轉
+    const order = this.players.filter(p => p.inHand);
+    let dealerIdx = 0;
+    if (this.dealerId) {
+      const prevPos = this.players.findIndex(p => p.id === this.dealerId);
+      for (let k = 1; k <= this.players.length; k++) {
+        const cand = this.players[(prevPos + k) % this.players.length];
+        const oi = order.indexOf(cand);
+        if (oi >= 0) { dealerIdx = oi; break; }
+      }
+    }
+    this.dealerId = order[dealerIdx].id;
+    this.street = 'preflop';
+    this.phase = 'playing';
+    const n = order.length;
+    const sbP = order[(dealerIdx + (n === 2 ? 0 : 1)) % n];
+    const bbP = order[(dealerIdx + (n === 2 ? 1 : 2)) % n];
+    this.postBlind(sbP, this.sb, '小盲');
+    this.postBlind(bbP, this.bb, '大盲');
+    this.currentBet = this.bb;
+    this.lastRaiseSize = this.bb;
+    const first = n === 2 ? sbP : order[(dealerIdx + 3) % n];
+    this.addLog(`— 第 ${this.handNumber} 手開始（莊家 ${order[dealerIdx].name}，盲注 ${this.sb}/${this.bb}）—`);
+    this.setTurn(first);
+  }
+  postBlind(p, amt, label) {
+    const pay = Math.min(amt, p.chips);
+    p.chips -= pay; p.streetBet += pay; p.committed += pay;
+    if (p.chips === 0) p.allIn = true;
+    p.lastAction = label + ' ' + pay;
+  }
+  setTurn(p) {
+    this.turnId = p.id;
+    this.turnDeadline = this.t + 30000;
+    if (p.isBot) {
+      const view = this.botView(p);
+      this.botActAt = this.t + botThinkMs(view);
+    }
+  }
+  botView(p) {
+    const toCall = this.currentBet - p.streetBet;
+    return {
+      hole: p.cards.slice(), board: this.board.slice(),
+      toCall, pot: this.potTotal(), currentBet: this.currentBet,
+      myStreetBet: p.streetBet, myChips: p.chips, bb: this.bb,
+      minRaiseTo: this.currentBet + this.lastRaiseSize,
+      activeOpps: this.activeInHand().filter(x => x.id !== p.id).length,
+      personality: p.personality,
+    };
+  }
+  potTotal() { return this.players.reduce((s, p) => s + p.committed, 0); }
+  potsBreakdown() {
+    const contribs = this.players.filter(p => p.committed > 0).map(p => ({ p, amt: p.committed }));
+    if (!contribs.length) return [];
+    const levels = [...new Set(contribs.map(c => c.amt))].sort((a, b) => a - b);
+    const pots = [];
+    let prev = 0;
+    for (const L of levels) {
+      let amt = 0;
+      for (const c of contribs) amt += Math.max(0, Math.min(c.amt, L) - prev);
+      const eligible = contribs.filter(c => c.amt >= L && !c.p.folded).map(c => c.p.id);
+      if (amt > 0) pots.push({ amount: amt, eligible });
+      prev = L;
+    }
+    return pots;
+  }
+
+  act(playerId, type, raiseTo) {
+    if (this.phase !== 'playing') return { error: '現在不能行動' };
+    const p = this.player(playerId);
+    if (!p || this.turnId !== playerId || !p.inHand || p.folded) return { error: '還沒輪到你' };
+    const toCall = this.currentBet - p.streetBet;
+    if (type === 'fold') { this.applyFold(p, '棄牌'); }
+    else if (type === 'check') {
+      if (toCall !== 0) return { error: '有人下注，不能讓牌' };
+      p.acted = true; p.lastAction = '讓牌';
+      this.addLog(`${p.name} 讓牌`);
+    } else if (type === 'call') {
+      if (toCall <= 0) return { error: '不需要跟注' };
+      const pay = Math.min(toCall, p.chips);
+      p.chips -= pay; p.streetBet += pay; p.committed += pay;
+      if (p.chips === 0) p.allIn = true;
+      p.acted = true; p.lastAction = '跟注 ' + p.streetBet;
+      this.addLog(`${p.name} 跟注到 ${p.streetBet}`);
+    } else if (type === 'raise' || type === 'allin') {
+      let target = type === 'allin' ? p.streetBet + p.chips : Math.floor(Number(raiseTo) || 0);
+      if (target <= this.currentBet && !(type === 'allin' && p.streetBet + p.chips <= this.currentBet)) {
+        // 全下金額小於目前注額 → 視為跟注全下
+        if (type === 'allin') {
+          const pay = p.chips;
+          p.chips = 0; p.streetBet += pay; p.committed += pay; p.allIn = true;
+          p.acted = true; p.lastAction = '全下 ' + p.streetBet;
+          this.addLog(`${p.name} 全下 ${p.streetBet}`);
+          return this.afterAction();
+        }
+        return { error: '加注金額不足' };
+      }
+      target = Math.min(target, p.streetBet + p.chips);
+      const minFull = this.currentBet + this.lastRaiseSize;
+      const isFullRaise = target >= minFull;
+      if (target < minFull && target !== p.streetBet + p.chips) return { error: '低於最小加注 ' + minFull };
+      const pay = target - p.streetBet;
+      p.chips -= pay; p.streetBet = target; p.committed += pay;
+      if (p.chips === 0) p.allIn = true;
+      const inc = target - this.currentBet;
+      this.currentBet = target;
+      if (isFullRaise) {
+        this.lastRaiseSize = inc;
+        for (const o of this.players) if (o.id !== p.id && o.inHand && !o.folded) o.acted = false;
+      }
+      p.acted = true; p.lastAction = (type === 'allin' ? '全下 ' : '加注 ') + target;
+      this.addLog(`${p.name} ${type === 'allin' ? '全下' : '加注'}到 ${target}`);
+    } else return { error: '未知行動' };
+    return this.afterAction();
+  }
+  applyFold(p, label) {
+    p.folded = true; p.acted = true; p.lastAction = label;
+    this.addLog(`${p.name} ${label}`);
+  }
+  afterAction() {
+    const active = this.activeInHand();
+    if (active.length === 1) { this.endByFold(active[0]); return { ok: true }; }
+    const needAct = active.filter(p => !p.allIn && (!p.acted || p.streetBet < this.currentBet));
+    if (needAct.length === 0) { this.advanceStreet(); return { ok: true }; }
+    // 下一位：從目前行動者之後找
+    const order = this.players;
+    const curIdx = order.findIndex(p => p.id === this.turnId);
+    for (let k = 1; k <= order.length; k++) {
+      const cand = order[(curIdx + k) % order.length];
+      if (cand.inHand && !cand.folded && !cand.allIn && (!cand.acted || cand.streetBet < this.currentBet)) {
+        this.setTurn(cand);
+        return { ok: true };
+      }
+    }
+    this.advanceStreet();
+    return { ok: true };
+  }
+  advanceAfterAction() { if (this.phase === 'playing') this.afterAction(); }
+
+  advanceStreet() {
+    for (const p of this.players) { p.streetBet = 0; p.acted = false; }
+    this.currentBet = 0;
+    this.lastRaiseSize = this.bb;
+    const active = this.activeInHand();
+    if (this.street === 'preflop') { this.street = 'flop'; this.board = this.deck.slice(this.deckPos, this.deckPos + 3); this.deckPos += 3; }
+    else if (this.street === 'flop') { this.street = 'turn'; this.board.push(this.deck[this.deckPos++]); }
+    else if (this.street === 'turn') { this.street = 'river'; this.board.push(this.deck[this.deckPos++]); }
+    else if (this.street === 'river') { this.settleShowdown(); return; }
+    this.addLog(`— ${ { flop: '翻牌', turn: '轉牌', river: '河牌' }[this.street] }：${this.board.map(cardCode).join(' ')} —`);
+    const canAct = active.filter(p => !p.allIn);
+    if (canAct.length === 0) { // 全員全下：直接開完
+      while (this.board.length < 5) this.board.push(this.deck[this.deckPos++]);
+      this.settleShowdown();
+      return;
+    }
+    // 翻後由莊家後第一位可行動者先動
+    const order = this.players;
+    const dIdx = order.findIndex(p => p.id === this.dealerId);
+    for (let k = 1; k <= order.length; k++) {
+      const cand = order[(dIdx + k) % order.length];
+      if (cand.inHand && !cand.folded && !cand.allIn) { this.setTurn(cand); return; }
+    }
+  }
+
+  endByFold(winner) {
+    const pot = this.potTotal();
+    winner.chips += pot;
+    winner.totalWins++;
+    for (const p of this.players) if (p.isBot) { /* 統計在決策處 */ }
+    if (winner.isBot) this.stats.botWins++;
+    this.revealedDeck = deckString(this.deck);
+    this.turnId = null;
+    const foldedOpps = this.players.filter(p => p.inHand && p.id !== winner.id).map(p => p.id);
+    this.lastResult = { text: `${winner.name} 贏得底池 ${pot}（其他人棄牌）`, winnerId: winner.id, pot, byFold: true };
+    this.addLog(this.lastResult.text);
+    this.checkChipEliminations(winner.id);
+    if (this.mode === 'blood' && !winner.eliminated) {
+      this.pendingShow = {
+        winnerId: winner.id,
+        foldedOpps,
+        classification: this.classifyShow(winner),
+        resolved: false,
+        createdAt: this.t,
+      };
+      this.phase = 'showWindow';
+      this.phaseEndsAt = this.t + 2000;
+    } else {
+      this.phase = 'handEnd';
+      this.phaseEndsAt = this.t + 1500;
+    }
+    this.afterHandEndCheck();
+  }
+
+  settleShowdown() {
+    this.street = 'showdown';
+    this.turnId = null;
+    const pots = this.potsBreakdown();
+    const results = [];
+    let firstWinner = null;
+    for (const pot of pots) {
+      const cands = pot.eligible.map(id => this.player(id)).filter(Boolean);
+      if (!cands.length) continue;
+      let best = null, winners = [];
+      for (const p of cands) {
+        const sc = evaluate7([...p.cards, ...this.board]);
+        p.showScore = sc;
+        const cmp = best ? compareScore(sc, best) : 1;
+        if (cmp > 0) { best = sc; winners = [p]; }
+        else if (cmp === 0) winners.push(p);
+      }
+      const share = Math.floor(pot.amount / winners.length);
+      let remainder = pot.amount - share * winners.length;
+      for (const w of winners) {
+        let gain = share + (remainder > 0 ? 1 : 0);
+        if (remainder > 0) remainder--;
+        w.chips += gain;
+        w.totalWins++;
+        if (w.isBot) this.stats.botWins++;
+        if (!firstWinner) firstWinner = w;
+        results.push(`${w.name} 以${HAND_NAMES[best[0]]}贏得 ${gain}`);
+      }
+    }
+    this.revealedDeck = deckString(this.deck);
+    this.lastResult = { text: '攤牌：' + results.join('；'), winnerId: firstWinner ? firstWinner.id : null, pot: this.potTotal(), byFold: false };
+    this.addLog(this.lastResult.text);
+    this.checkChipEliminations(firstWinner ? firstWinner.id : null);
+    this.phase = 'handEnd';
+    this.phaseEndsAt = this.t + 2000; // 攤牌勝停 2 秒看結果
+    this.afterHandEndCheck();
+  }
+
+  checkChipEliminations(killerId) {
+    if (this.mode !== 'blood') return;
+    for (const p of this.players) {
+      if (p.inHand && p.chips <= 0 && !p.eliminated) {
+        p.eliminated = true;
+        this.addLog(`💀 ${p.name} 籌碼歸零出局`);
+      }
+    }
+  }
+  afterHandEndCheck() {
+    if (this.mode !== 'blood') return;
+    const alive = this.players.filter(p => !p.eliminated);
+    if (this.players.length >= 2 && alive.length <= 1 && this.handNumber > 0) {
+      // 等本手 phase 結束後由 maybeStart 轉 matchOver；先標記
+      this.matchPending = true;
+    }
+  }
+
+  /* ---------- 血條秀牌 ---------- */
+  classifyShow(winner) {
+    const cards = [...winner.cards, ...this.board];
+    const sc = evaluate7(cards);
+    // 用牌力估算（對照隨機牌的相對強度近似）：成牌類別 + 估算值
+    const eq = this.board.length ? postflopStrength(winner.cards, this.board) : preflopStrength(winner.cards);
+    let kind = 'normal';
+    if (eq >= 0.62 || sc[0] >= 3) kind = 'strong';
+    else if (eq < 0.42) kind = 'bluff';
+    // 離譜度：牌越弱、下注佔池比越高、被唬走的人越多 → 越離譜
+    const pot = Math.max(this.potTotal(), 1);
+    const betRatio = winner.committed / pot;
+    const foldedCount = this.players.filter(p => p.inHand && p.id !== winner.id).length;
+    let base = 12 + (0.42 - Math.max(eq, 0)) * 22 + betRatio * 5 + Math.max(0, foldedCount - 1) * 2;
+    base = Math.round(Math.min(25, Math.max(14, base)));
+    return { kind, eq: Math.round(eq * 100) / 100, bluffBase: base, handCat: sc[0] };
+  }
+  showDecision(playerId, choice, mode2) {
+    if (this.phase !== 'showWindow' || !this.pendingShow) return { error: '不在秀牌時間' };
+    const ps = this.pendingShow;
+    if (ps.winnerId !== playerId || ps.resolved) return { error: '只有贏家能決定秀牌' };
+    const winner = this.player(playerId);
+    ps.resolved = true;
+    if (choice === 'none') { this.addLog(`${winner.name} 選擇不秀牌`); return { ok: true }; }
+    const half = choice === 'show1';
+    const shown = half ? [winner.cards[0]] : winner.cards.slice();
+    this.shownCards = { playerId: winner.id, cards: shown.map(c => ({ ...c })) };
+    const cls = ps.classification;
+    const victims = ps.foldedOpps.map(id => this.player(id)).filter(p => p && !p.eliminated);
+    const eff = v => half ? Math.ceil(v / 2) : v;
+    if (cls.kind === 'strong') {
+      for (const v of victims) this.damageHp(v, eff(5), winner, '實力秀');
+      this.addLog(`🔥 ${winner.name} 秀出${HAND_NAMES[cls.handCat]}（實力秀），對手各 -${eff(5)} 血`);
+    } else if (cls.kind === 'normal') {
+      if (mode2 === 'heal') {
+        winner.hp = Math.min(100, winner.hp + eff(6));
+        this.addLog(`💚 ${winner.name} 普通秀牌，補自己 +${eff(6)} 血`);
+      } else {
+        for (const v of victims) this.damageHp(v, eff(3), winner, '普通秀');
+        this.addLog(`✨ ${winner.name} 普通秀牌，對手各 -${eff(3)} 血`);
+      }
+    } else {
+      for (const v of victims) {
+        const key = v.id + '>' + winner.id;
+        const stacks = this.anger.get(key) || 0;
+        const mult = [1, 1.25, 1.5, 1.75][Math.min(stacks, 3)];
+        const dmg = Math.min(30, Math.round(cls.bluffBase * mult * (half ? 0.5 : 1)));
+        this.anger.set(key, Math.min(3, stacks + 1));
+        this.damageHp(v, dmg, winner, '炸唬秀');
+        this.addLog(`😡 ${v.name} 被 ${winner.name} 炸唬秀牌，-${dmg} 血${stacks ? `（怒氣 ${stacks + 1} 層）` : ''}`);
+      }
+      if (!victims.length) this.addLog(`${winner.name} 秀出炸唬牌`);
+    }
+    return { ok: true };
+  }
+  damageHp(victim, dmg, killer, why) {
+    victim.hp -= dmg;
+    if (victim.hp <= 0 && !victim.eliminated) {
+      victim.hp = 0;
+      victim.eliminated = true;
+      const bounty = victim.chips;
+      victim.chips = 0;
+      if (killer && bounty > 0) {
+        killer.chips += bounty;
+        this.addLog(`💀 ${victim.name} 血量歸零出局（${why}），剩餘籌碼 ${bounty} 歸 ${killer.name}（擊殺賞金）`);
+      } else {
+        this.addLog(`💀 ${victim.name} 血量歸零出局（${why}）`);
+      }
+    }
+  }
+
+  restart() {
+    if (this.mode !== 'blood') return { error: '一般模式不用重開' };
+    for (const p of this.players) { p.chips = this.startChips; p.hp = 100; p.eliminated = false; p.totalWins = 0; }
+    this.anger.clear();
+    this.handNumber = 0;
+    this.phase = 'waiting';
+    this.matchPending = false;
+    this.addLog('🔄 房主重開整場：血量與籌碼重置');
+    return { ok: true };
+  }
+
+  /* ---------- 主迴圈 ---------- */
+  tick(now) {
+    this.t = now;
+    if (this.phase === 'playing' && this.turnId) {
+      const p = this.player(this.turnId);
+      if (!p) { this.afterAction(); return; }
+      if (p.isBot) {
+        if (now >= this.botActAt) {
+          const view = this.botView(p);
+          const dec = botDecide(view);
+          this.stats.botDecisions++;
+          if (dec.type === 'fold') this.stats.botFolds++;
+          if (dec.type === 'raise') this.act(p.id, 'raise', dec.raiseTo);
+          else this.act(p.id, dec.type);
+        }
+      } else if (now >= this.turnDeadline) {
+        // 超時：可免費讓牌改判讓牌，否則自動棄牌
+        const toCall = this.currentBet - p.streetBet;
+        if (toCall <= 0) {
+          p.acted = true; p.lastAction = '超時自動讓牌';
+          this.addLog(`⏱ ${p.name} 超時未行動，自動讓牌`);
+          this.afterAction();
+        } else {
+          this.addLog(`⏱ ${p.name} 超時自動棄牌`);
+          this.applyFold(p, '超時自動棄牌');
+          this.afterAction();
+        }
+      }
+      return;
+    }
+    // 電腦贏家在秀牌窗內自行決定（依個性有時秀、有時不秀）
+    if (this.phase === 'showWindow' && this.pendingShow && !this.pendingShow.resolved && now >= this.pendingShow.createdAt + 700) {
+      const w = this.player(this.pendingShow.winnerId);
+      if (w && w.isBot) {
+        const showProb = { TAG: 0.35, LAG: 0.55, TP: 0.20, LP: 0.40 }[w.personality] ?? 0.35;
+        if (Math.random() < showProb) {
+          const choice = Math.random() < 0.75 ? 'show2' : 'show1';
+          const mode2 = Math.random() < 0.6 ? 'drain' : 'heal';
+          this.showDecision(w.id, choice, mode2);
+        } else {
+          this.showDecision(w.id, 'none');
+        }
+      }
+    }
+    if ((this.phase === 'showWindow' || this.phase === 'handEnd') && now >= this.phaseEndsAt) {
+      if (this.phase === 'showWindow' && this.pendingShow && !this.pendingShow.resolved) {
+        const w = this.player(this.pendingShow.winnerId);
+        if (w) this.addLog(`${w.name} 未決定秀牌，自動不秀`);
+        this.pendingShow.resolved = true;
+      }
+      this.phase = 'waiting';
+      if (this.matchPending) {
+        this.matchPending = false;
+        const alive = this.players.filter(p => !p.eliminated);
+        if (alive.length <= 1 && this.players.length >= 2) {
+          this.phase = 'matchOver';
+          if (alive.length === 1) {
+            this.lastResult = { text: `🏆 ${alive[0].name} 成為最後存活者，贏下整場！` };
+            this.addLog(this.lastResult.text);
+          }
+          return;
+        }
+      }
+      this.maybeStart();
+      return;
+    }
+    if (this.phase === 'waiting') this.maybeStart();
+  }
+
+  /* ---------- 對外狀態（遮罩他人底牌） ---------- */
+  viewFor(viewerId) {
+    const inShowdown = this.street === 'showdown' || this.phase === 'handEnd' || this.phase === 'showWindow';
+    const players = this.players.map(p => {
+      const isSelf = p.id === viewerId;
+      const revealed = isSelf || (inShowdown && p.inHand && !p.folded) || (this.shownCards && this.shownCards.playerId === p.id);
+      return {
+        id: p.id, name: p.name, isBot: p.isBot,
+        personality: p.isBot ? PERSONALITIES[p.personality].label : null,
+        chips: p.chips, hp: p.hp, inHand: p.inHand, folded: p.folded, allIn: p.allIn,
+        streetBet: p.streetBet, committed: p.committed, eliminated: p.eliminated,
+        lastAction: p.lastAction, isDealer: p.id === this.dealerId, isTurn: p.id === this.turnId,
+        cards: p.inHand ? (revealed ? p.cards : p.cards.map(() => null)) : [],
+        cardCount: p.inHand ? p.cards.length : 0,
+      };
+    });
+    const turnP = this.turnId ? this.player(this.turnId) : null;
+    return {
+      mode: this.mode, phase: this.phase, street: this.street,
+      handNumber: this.handNumber, minPlayers: this.minPlayers,
+      sb: this.sb, bb: this.bb, startChips: this.startChips,
+      board: this.board, pot: this.potTotal(),
+      pots: this.potsBreakdown().map((x, i) => ({ amount: x.amount, label: i === 0 ? '主池' : '邊池' + i })),
+      players, currentBet: this.currentBet,
+      turnId: this.turnId,
+      turnMsLeft: turnP ? Math.max(0, (turnP.isBot ? this.botActAt : this.turnDeadline) - this.t) : 0,
+      turnIsBot: turnP ? turnP.isBot : false,
+      deckHash: this.deckHash,
+      revealedDeck: (this.phase === 'handEnd' || this.phase === 'showWindow' || this.phase === 'waiting' || this.phase === 'matchOver') ? this.revealedDeck : null,
+      pendingShow: this.pendingShow && this.phase === 'showWindow' ? {
+        winnerId: this.pendingShow.winnerId,
+        kind: this.pendingShow.classification.kind,
+        msLeft: Math.max(0, this.phaseEndsAt - this.t),
+        resolved: this.pendingShow.resolved,
+      } : null,
+      shownCards: this.shownCards,
+      lastResult: this.lastResult,
+      log: this.log.slice(-40),
+      seatedCount: this.players.length,
+      stats: this.stats,
+    };
+  }
+}
+
+module.exports = { Game, evaluate7, compareScore, deckString, hashDeckString, fullDeck, cryptoShuffle, cardCode, HAND_NAMES, PERSONALITIES, preflopStrength, postflopStrength, botDecide };
