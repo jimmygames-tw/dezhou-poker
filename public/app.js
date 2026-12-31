@@ -291,10 +291,61 @@ const EMOTES = ['😀', '😂', '😡', '💢', '😱', '😭', '🤔', '😏', 
   $('btnEmote').onclick = () => { pop.classList.toggle('hidden'); sfx.click(); };
 }
 
+/* ---------- 籌碼飛行動畫（WAAPI；不支援的環境自動停用，版面幾何不受影響） ---------- */
+const HAS_WAAPI = typeof Element !== 'undefined' && typeof Element.prototype.animate === 'function';
+function animateEl(el, keyframes, opts) {
+  if (!HAS_WAAPI || !el) return null;
+  try { return el.animate(keyframes, opts); } catch { return null; }
+}
+let ghostCount = 0;
+/* 籌碼沿弧線從 from 飛到 to（% 座標）：中途抬高、落定帶一點下沉回彈；分波靠 delay 錯開 */
+function flyChips(from, to, amount, delay = 0, dur = 560) {
+  if (!HAS_WAAPI || ghostCount > 24) return; // 同時飛行數設上限，保手機效能
+  const felt = $('felt');
+  const fw = felt.clientWidth, fh = felt.clientHeight;
+  if (!fw || !fh) return;
+  const el = document.createElement('div');
+  el.className = 'flychips';
+  el.innerHTML = chipStackHtml(amount);
+  el.style.left = from.x + '%'; el.style.top = from.y + '%';
+  felt.appendChild(el);
+  ghostCount++;
+  const dx = (to.x - from.x) / 100 * fw, dy = (to.y - from.y) / 100 * fh;
+  const lift = Math.min(48, Math.max(16, Math.hypot(dx, dy) * 0.18));
+  const anim = animateEl(el, [
+    { transform: 'translate(-50%,-50%) scale(.85)', opacity: .95 },
+    { transform: `translate(calc(-50% + ${dx * 0.5}px), calc(-50% + ${dy * 0.5 - lift}px)) scale(1)`, opacity: 1, offset: .55 },
+    { transform: `translate(calc(-50% + ${dx}px), calc(-50% + ${dy + 3}px)) scale(.96)`, opacity: 1, offset: .88 },
+    { transform: `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px)) scale(1)`, opacity: .92 },
+  ], { duration: dur, delay, easing: 'cubic-bezier(.25,.7,.3,1)', fill: 'forwards' });
+  const done = () => { el.remove(); ghostCount--; };
+  if (anim && anim.finished) anim.finished.then(done, done);
+  else setTimeout(done, delay + dur + 80);
+}
+const POT_POS = bloodMode => ({ x: 50, y: bloodMode ? 50 : 49 }); // 底池列大約位置（%），籌碼進出池的起訖點
+
+/* 派彩排空：底池那一堆就是派彩來源——三波飛出的同時中間的堆同步縮小，飛完消失並標記該手已派彩，
+ * 之後 render 不再畫靜態底池堆／數字（修舊版「靜態全堆＋飛行籌碼並存、飛完 transform 重置又跳回一整堆」的重複感） */
+let potPaidHand = -1;          // 已派彩的手號：該手在中間不再顯示底池
+let potDrainTimers = [];
+function drainPotToWinner(handNo) {
+  const pv = $('potVisual');
+  potDrainTimers.forEach(clearTimeout); potDrainTimers = [];
+  pv.style.transition = 'transform .18s ease, opacity .18s ease';
+  pv.style.transform = 'scale(.68)';
+  potDrainTimers.push(setTimeout(() => { pv.style.transform = 'scale(.45)'; }, 180));
+  potDrainTimers.push(setTimeout(() => { pv.style.transform = 'scale(.22)'; pv.style.opacity = '.5'; }, 360));
+  potDrainTimers.push(setTimeout(() => {
+    potPaidHand = handNo;
+    pv.style.transform = ''; pv.style.opacity = ''; pv.style.transition = '';
+    if (state) render();
+  }, 560));
+}
+
 /* ---------- 渲染 ---------- */
-function cardEl(c, small, delayMs) {
+function cardEl(c, small, delayMs, cls) {
   const d = document.createElement('div');
-  d.className = 'pcard' + (small ? ' small' : '');
+  d.className = 'pcard' + (small ? ' small' : '') + (cls ? ' ' + cls : '');
   if (!c) { d.classList.add('back'); d.textContent = '🂠'; }
   else {
     if (c.s === 'h' || c.s === 'd') d.classList.add('red');
@@ -644,6 +695,11 @@ let boardNodes = [];           // [{key, node}] 與 #board 子節點一一對應
 let potSig = null;             // 底池籌碼堆上次金額
 let logSig = null;             // 紀錄面板上次簽名
 let showSig = null;            // 秀牌提示上次簽名
+let showPicking = false;       // 秀一張選牌中（本地即時狀態，伺服器 pendingShow.picking 為準）
+async function sendShowChoice(body) {
+  if (!session) return;
+  try { await api(`/api/rooms/${session.roomCode}/show`, { playerId: session.playerId, token: session.token, ...body }); poll(); } catch { /* 逾時等，下一輪 poll 同步 */ }
+}
 function charwrapOf(pid) {
   const R = seatNodes.get(pid);
   if (R && R.charwrap) return R.charwrap;
@@ -665,7 +721,7 @@ function buildSeat(p, blood) {
     seat.innerHTML = `
       <div class="mainrow">
         <div class="charcol">
-          <div class="hpwrap"><span class="hpheart">❤️</span><div class="hpbar"><div></div></div><span class="hpnum"></span><span class="shieldnum hidden"></span></div>
+          <div class="hpwrap"><span class="hpheart">❤️</span><div class="hpbar"><div class="hpfill"></div><div class="shieldfill"></div></div><span class="hpnum"></span></div>
           <div class="charwrap"><img class="charimg" alt=""></div>
         </div>
         <div class="cards"></div>
@@ -688,9 +744,9 @@ function buildSeat(p, blood) {
   img.alt = charOf(p).name;
   return {
     root: seat, blood,
-    hpFill: seat.querySelector('.hpbar > div'),
+    hpFill: seat.querySelector('.hpbar > .hpfill'),
+    shieldFill: seat.querySelector('.hpbar > .shieldfill'),
     hpNum: seat.querySelector('.hpnum'),
-    shieldNum: seat.querySelector('.shieldnum'),
     nm: seat.querySelector('.nm'),
     chips: seat.querySelector('.chips'),
     badges: seat.querySelector('.badges'),
@@ -707,6 +763,9 @@ function resetRenderCaches() {
   for (const B of boardNodes) B.node.remove();
   boardNodes = [];
   potSig = null; logSig = null; showSig = null;
+  showPicking = false;
+  potPaidHand = -1;
+  potDrainTimers.forEach(clearTimeout); potDrainTimers = [];
 }
 /* 飄字：atHead 時從角色頭頂往上飄（不壓到牌）；掃掠盒（起點到上升終點）若撞到保留區或秀牌堆，
  * 水平位移找空位，保證整段路徑不壓住橫幅／公共牌／底池／秀出的牌 */
@@ -869,19 +928,17 @@ function render() {
     let cls = 'seat' + (blood ? ' bloodseat mode-' + seatMode : '') + (p.id === s.youId ? ' me' : '') + (p.isTurn && s.phase === 'playing' ? ' turn' : '') + (p.folded && p.inHand ? ' folded' : '') + (p.eliminated ? ' eliminated' : '');
     if (seat.classList.contains('allinPulse')) cls += ' allinPulse';
     if (seat.className !== cls) seat.className = cls;
-    // 血條（血條模式）；護盾顯示在血條同一列（數字後面），盾為 0 時隱藏不佔位
+    // 血條（血條模式）：護盾整合進血條本體——紅色血量段後面接一段淺藍護盾段（不再用旁邊的小膠囊），
+    // 數字顯示「血量+護盾」（如 100+12）；刻度＝max(100, 血+盾)，被扣血時護盾段先縮、縮完才縮血量段（與伺服器先扣盾一致）
     if (blood) {
-      const w = Math.max(0, p.hp) + '%';
-      if (R.hpFill.style.width !== w) R.hpFill.style.width = w;
-      const hn = String(p.hp);
+      const hp = Math.max(0, p.hp), sh = Math.max(0, p.shield || 0);
+      const scale = Math.max(100, hp + sh);
+      const hw = (hp / scale * 100) + '%';
+      if (R.hpFill.style.width !== hw) R.hpFill.style.width = hw;
+      const sw = (sh / scale * 100) + '%';
+      if (R.shieldFill.style.width !== sw) R.shieldFill.style.width = sw;
+      const hn = sh > 0 ? hp + '+' + sh : String(hp);
       if (R.hpNum.textContent !== hn) R.hpNum.textContent = hn;
-      const sh = p.shield || 0;
-      if (R.shieldNum) {
-        const shTxt = '🛡️' + sh;
-        if (sh > 0 && R.shieldNum.textContent !== shTxt) R.shieldNum.textContent = shTxt;
-        const hide = sh <= 0;
-        if (R.shieldNum.classList.contains('hidden') !== hide) R.shieldNum.classList.toggle('hidden', hide);
-      }
     }
     // 角色圖：src 沒變就不重設，避免圖片重載閃爍
     const src = `assets/chars/${charOf(p).key}.png`;
@@ -936,13 +993,34 @@ function render() {
       const newHand = R.cardsHand !== s.handNumber;
       R.cards.innerHTML = '';
       if (p.inHand) {
+        // 攤牌亮底牌逐家依序翻：依伺服器給的 showdownReveal 順序，每家間隔約 450ms（自己的牌早就看得到、不翻）
+        const revealIdx = s.street === 'showdown' && Array.isArray(s.showdownReveal) && p.id !== s.youId
+          ? s.showdownReveal.indexOf(p.id) : -1;
         p.cards.forEach((c, ci) => {
-          const dealDelay = newHand ? (displayIdx * 2 + ci) * 200 : 0;
-          R.cards.appendChild(cardEl(c, true, dealDelay));
+          if (revealIdx >= 0 && c) {
+            R.cards.appendChild(cardEl(c, true, revealIdx * 450 + ci * 130, 'flip'));
+          } else {
+            const dealDelay = newHand ? (displayIdx * 2 + ci) * 200 : 0;
+            R.cards.appendChild(cardEl(c, true, dealDelay));
+          }
         });
       }
       R.cardsSig = cardsSig;
       R.cardsHand = s.handNumber;
+    }
+    // 秀一張選牌中：贏家自己的底牌在座位上亮起可點（點哪張秀哪張，與提示列的大牌按鈕二擇一即可）
+    if (p.id === s.youId) {
+      const picking = s.phase === 'showWindow' && s.pendingShow && !s.pendingShow.resolved
+        && s.pendingShow.winnerId === p.id && (showPicking || s.pendingShow.picking);
+      R.cards.querySelectorAll('.pcard').forEach((el, i) => {
+        if (picking) {
+          el.classList.add('pickable');
+          el.onclick = () => { ensureAudio(); sfx.swish(); sendShowChoice({ choice: 'show1', cardIndex: i }); };
+        } else if (el.classList.contains('pickable')) {
+          el.classList.remove('pickable');
+          el.onclick = null;
+        }
+      });
     }
     // 下注籌碼堆：停在座位前方；血條模式位置延後到 stack 套用時依全桌座位幾何計算（避開所有人的角色＋牌），
     // 一般模式維持朝桌心內縮
@@ -1089,17 +1167,24 @@ function render() {
     }
   }
   // 籌碼堆／秀牌堆節點重用：簽名沒變就不重建內容（裡面的牌不重播進場動畫）
+  // 下注堆消失＝籌碼進底池（換街收池／結算）：不要直接蒸發，先沿弧線飛進底池再移除
   for (const [key, S] of stackNodes) {
-    if (!desiredStacks.has(key)) { S.node.remove(); stackNodes.delete(key); }
+    if (!desiredStacks.has(key)) {
+      if (S.isBet && S.amt > 0 && S.x != null && (s.phase === 'playing' || s.phase === 'handEnd' || s.phase === 'showWindow')) {
+        flyChips({ x: S.x, y: S.y }, POT_POS(blood), S.amt, 0, s.phase === 'playing' ? 560 : 380);
+      }
+      S.node.remove(); stackNodes.delete(key);
+    }
   }
   const placedBetBoxes = []; // 本輪已定案的下注堆盒（下注堆彼此、莊家鈕都要避開）
   for (const [key, d] of desiredStacks) {
     let S = stackNodes.get(key);
+    const seatX = d.x, seatY = d.y; // 下注堆進場起點＝玩家座位（定案位置在下面才覆寫 d.x/d.y）
     if (!S) {
       const node = document.createElement('div');
       node.className = 'betstack';
       felt.appendChild(node);
-      S = { node, sig: null };
+      S = { node, sig: null, amt: null, x: null, y: null, isBet: false, born: false };
       stackNodes.set(key, S);
     }
     if (d.betPid) { // 血條模式下注堆：依全桌幾何即時算位置（避開所有座位的角色＋牌、關鍵元素與保留區）
@@ -1117,6 +1202,32 @@ function render() {
     if (S.node.style.left !== sx) S.node.style.left = sx;
     if (S.node.style.top !== sy) S.node.style.top = sy;
     if (S.sig !== d.sig) { d.build(S.node); S.sig = d.sig; }
+    // 籌碼移動動畫：新下注堆從玩家前方沿弧線滑進定位（不再瞬移跳現）；金額變大時落定彈跳一次
+    if (key.startsWith('bet:') && fw && fh) {
+      if (!S.born) {
+        const dx = (seatX - d.x) / 100 * fw, dy = (seatY - d.y) / 100 * fh;
+        if (Math.abs(dx) > 6 || Math.abs(dy) > 6) {
+          const lift = Math.min(40, Math.max(12, Math.hypot(dx, dy) * 0.16));
+          animateEl(S.node, [
+            { transform: `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px)) scale(.72)`, opacity: .55 },
+            { transform: `translate(calc(-50% + ${dx * 0.45}px), calc(-50% + ${dy * 0.45 - lift}px)) scale(.94)`, opacity: 1, offset: .55 },
+            { transform: 'translate(-50%, calc(-50% + 3px)) scale(1)', opacity: 1, offset: .86 },
+            { transform: 'translate(-50%, -50%) scale(1)', opacity: 1 },
+          ], { duration: 500, easing: 'cubic-bezier(.22,.8,.32,1)' });
+        }
+      } else if (S.amt != null && d.amt > S.amt) {
+        animateEl(S.node, [
+          { transform: 'translate(-50%, -50%)' },
+          { transform: 'translate(-50%, calc(-50% - 7px)) scale(1.06)', offset: .38 },
+          { transform: 'translate(-50%, calc(-50% + 1px)) scale(1)', offset: .74 },
+          { transform: 'translate(-50%, -50%)' },
+        ], { duration: 380, easing: 'ease-out' });
+      }
+    }
+    S.born = true;
+    S.isBet = key.startsWith('bet:');
+    if (d.amt != null) S.amt = d.amt;
+    S.x = d.x; S.y = d.y;
     if (fw && fh) { // 記錄籌碼堆盒供重疊量測（依金額分級的真實盒；秀牌堆用專屬尺寸）
       const half = key === 'shown' ? shownHalf() : (d.hw ? { w: d.hw, h: d.hh } : betHalf(d.amt || 0, d.label));
       const box = { l: d.x / 100 * fw - half.w, r: d.x / 100 * fw + half.w, t: d.y / 100 * fh - half.h, b: d.y / 100 * fh + half.h };
@@ -1126,10 +1237,13 @@ function render() {
   }
 
   // 中央：公共牌在上、底池列固定在其正下方（無底池時整列隱藏，版面不跳動到座位區）
-  if (potSig !== s.pot) { potSig = s.pot; $('potVisual').innerHTML = s.pot > 0 ? chipStackHtml(s.pot) : ''; }
-  $('potLabel').textContent = s.pot > 0 ? `底池 ${s.pot}` : '';
-  $('potsLabel').textContent = s.pots && s.pots.length > 1 ? s.pots.map(p => `${p.label} ${p.amount}`).join(' ・ ') : '';
-  $('potRow').style.display = s.pot > 0 ? 'flex' : 'none';
+  // 已派彩的那一手（potPaidHand）：底池已搬給贏家，中間不再畫靜態底池堆／金額數字，避免與飛行籌碼重複、或飛完又跳回來
+  const potPaid = potPaidHand === s.handNumber;
+  const dispPot = potPaid ? 0 : s.pot;
+  if (potSig !== dispPot) { potSig = dispPot; $('potVisual').innerHTML = dispPot > 0 ? chipStackHtml(dispPot) : ''; }
+  $('potLabel').textContent = dispPot > 0 ? `底池 ${dispPot}` : '';
+  $('potsLabel').textContent = !potPaid && s.pots && s.pots.length > 1 ? s.pots.map(p => `${p.label} ${p.amount}`).join(' ・ ') : '';
+  $('potRow').style.display = dispPot > 0 ? 'flex' : 'none';
   // 公共牌逐張比對身份（手號＋位置＋牌面）：未變的節點保留，只有新開的牌才播一次進場動畫
   const boardEl = $('board');
   while (boardNodes.length > s.board.length) boardNodes.pop().node.remove();
@@ -1144,16 +1258,16 @@ function render() {
   });
   $('phaseMsg').textContent = phaseTextFor(s);
 
-  // 底池飛向贏家動畫
+  // 底池派彩：中間那一堆就是來源——分三波沿弧線流向贏家的同時，中央堆同步縮小、飛完消失（drainPotToWinner），
+  // 不再用 transform 把整堆糊影拖過去再重置跳回來（舊行為會跟飛行籌碼並存成兩份、且 1.45 秒後又跳回一整堆）
   if ((s.phase === 'handEnd' || s.phase === 'showWindow') && lastPhase === 'playing' && s.lastResult && s.lastResult.winnerId) {
-    const pv = $('potVisual');
     const wIdx = s.players.findIndex(p => p.id === s.lastResult.winnerId);
     if (wIdx >= 0) {
       const di = (wIdx - myIdx + s.players.length) % s.players.length;
       const pos = lastPos[s.lastResult.winnerId] || seatPos(di, s.players.length, blood);
-      pv.style.transform = `translate(${(pos.x - 50) * 2.2}px, ${(pos.y - 46) * 2.2}px) scale(.4)`;
-      pv.style.opacity = '0.3';
-      setTimeout(() => { pv.style.transform = ''; pv.style.opacity = ''; }, 1450);
+      const waveAmt = Math.max(20, Math.floor((s.lastResult.pot || 60) / 3));
+      for (let wv = 0; wv < 3; wv++) flyChips(POT_POS(blood), pos, waveAmt, wv * 170, 720);
+      drainPotToWinner(s.handNumber);
       if (blood) coinRain(s.lastResult.winnerId);
     }
     if (s.lastResult.winnerId === s.youId) sfx.win();
@@ -1161,6 +1275,9 @@ function render() {
 
   // 秀牌提示（行內、非彈窗）
   const sp = $('showPrompt');
+  const myWindow = s.phase === 'showWindow' && s.pendingShow && !s.pendingShow.resolved && s.pendingShow.winnerId === s.youId;
+  if (!myWindow) showPicking = false;
+  const pickingNow = !!(myWindow && (showPicking || s.pendingShow.picking));
   if (s.phase === 'showWindow' && s.pendingShow) {
     sp.classList.remove('hidden');
     const mine = s.pendingShow.winnerId === s.youId;
@@ -1173,23 +1290,53 @@ function render() {
       : (healAmt > 0 && shieldGain > 0) ? `不秀（回血 +${healAmt}・轉盾 +${shieldGain}）`
       : healAmt > 0 ? `不秀（回血 +${healAmt}）`
       : `不秀（轉護盾 +${shieldGain}）`;
-    const sig = ['sw', s.pendingShow.winnerId, s.pendingShow.resolved ? 1 : 0, s.pendingShow.kind || '', secs, mine ? 1 : 0, healAmt, shieldGain].join('|');
+    const sig = ['sw', s.pendingShow.winnerId, s.pendingShow.resolved ? 1 : 0, s.pendingShow.kind || '', secs, mine ? 1 : 0, healAmt, shieldGain, pickingNow ? 1 : 0].join('|');
     if (sig === showSig) { /* 內容沒變，不重建（按鈕不被 poll 打斷） */ }
     else if (mine && !s.pendingShow.resolved) {
       const kind = s.pendingShow.kind;
       const kindText = kind === 'strong' ? '實力秀：最後棄牌者 -6 血' : kind === 'normal' ? '普通秀：最後棄牌者 -3 血' : '炸唬秀：最後棄牌者 -14 血';
-      sp.innerHTML = `<div>你贏了這一手，要秀牌嗎？（${kindText}；秀一張減半）剩 ${secs} 秒</div>
-        <div class="row">
-          <button data-show="show2" class="primary">秀兩張</button>
-          <button data-show="show1">秀一張</button>
-          <button data-show="none">${noneLabel}</button>
-        </div>`;
-      sp.querySelectorAll('button').forEach(b => b.onclick = async () => {
-        ensureAudio(); sfx.swish();
-        const v = b.dataset.show;
-        const choice = v === 'none' ? 'none' : v === 'show1' ? 'show1' : 'show2';
-        try { await api(`/api/rooms/${session.roomCode}/show`, { playerId: session.playerId, token: session.token, choice }); poll(); } catch { /* 逾時等 */ }
-      });
+      if (pickingNow) {
+        // 秀一張選牌：贏家自己的兩張牌變成可點的大按鈕，點哪張秀哪張；計時照舊，逾時由伺服器自動不秀
+        sp.innerHTML = `<div>秀一張：點你要秀的那一張牌（${kindText}；剩 ${secs} 秒，逾時自動不秀）</div>
+          <div class="row pickrow"></div>
+          <div class="row">
+            <button data-show="show2">改秀兩張</button>
+            <button data-show="none">${noneLabel}</button>
+          </div>`;
+        const row = sp.querySelector('.pickrow');
+        (meP ? meP.cards : []).forEach((c, i) => {
+          if (!c) return;
+          const b = document.createElement('button');
+          b.type = 'button'; b.className = 'pickcard';
+          b.appendChild(cardEl(c, false));
+          b.onclick = () => { ensureAudio(); sfx.swish(); sendShowChoice({ choice: 'show1', cardIndex: i }); };
+          row.appendChild(b);
+        });
+        sp.querySelectorAll('button[data-show]').forEach(b => b.onclick = () => {
+          ensureAudio(); sfx.swish();
+          if (b.dataset.show === 'none') { showPicking = false; sendShowChoice({ choice: 'none' }); }
+          else sendShowChoice({ choice: 'show2' });
+        });
+      } else {
+        sp.innerHTML = `<div>你贏了這一手，要秀牌嗎？（${kindText}；秀一張減半）剩 ${secs} 秒</div>
+          <div class="row">
+            <button data-show="show2" class="primary">秀兩張</button>
+            <button data-show="show1">秀一張</button>
+            <button data-show="none">${noneLabel}</button>
+          </div>`;
+        sp.querySelectorAll('button').forEach(b => b.onclick = () => {
+          ensureAudio(); sfx.swish();
+          const v = b.dataset.show;
+          if (v === 'show1') {
+            // 先進選牌狀態（本地立刻切換不等 poll，伺服器同步進 picking），再讓贏家點牌
+            showPicking = true; showSig = null;
+            sendShowChoice({ choice: 'show1' });
+            render();
+          } else {
+            sendShowChoice({ choice: v === 'none' ? 'none' : 'show2' });
+          }
+        });
+      }
     } else {
       sp.innerHTML = `<div>等贏家決定要不要秀牌…（剩 ${secs} 秒）</div>`;
     }
