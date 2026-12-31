@@ -191,6 +191,24 @@ function botDecide(view) {
   if (rng() < P.bluff * 0.7 && eq < 0.3) { const r = raiseAction(0.8); if (r) return r; } // 加注詐唬
   return { type: 'call', eq };
 }
+/* 電腦秀一張挑牌（照個性／分類）：炸唬秀看起來嚇人的那張（同花假象優先、再比大小）、
+ * 實力秀成牌關鍵張（有配到公共牌的那張）、普通秀低調秀小張。純資訊／心理戰，扣血數字不變。 */
+function botPickShowCard(cards, board, kind) {
+  if (!cards || cards.length < 2) return 0;
+  const [a, b] = cards;
+  if (kind === 'strong') {
+    const aHit = board.some(c => c.r === a.r), bHit = board.some(c => c.r === b.r);
+    if (aHit !== bHit) return aHit ? 0 : 1;
+    return a.r >= b.r ? 0 : 1;
+  }
+  if (kind === 'bluff') {
+    const suitCount = s => board.filter(c => c.s === s).length;
+    const aS = suitCount(a.s), bS = suitCount(b.s);
+    if (aS !== bS) return aS > bS ? 0 : 1;
+    return a.r >= b.r ? 0 : 1;
+  }
+  return a.r <= b.r ? 0 : 1; // normal：秀小張
+}
 function botThinkMs(view) {
   const rng = Math.random;
   const raw = view.board.length === 0 ? preflopStrength(view.hole) : postflopStrength(view.hole, view.board);
@@ -227,6 +245,8 @@ class Game {
     this.phaseEndsAt = 0;
     this.pendingShow = null;
     this.lastResult = null;
+    this.runout = null; // 全員全下慢速開牌：{nextAt} 伺服器節奏逐張開（2026-12-31 定案）
+    this.showdownReveal = null; // 攤牌亮牌順序（pid 陣列），供前端逐家翻牌
     this.shownCards = null; // {playerId, cards:[...]} 秀牌攤在桌面
     this.lastFoldId = null; // 本手最後一位棄牌者（血條秀牌只扣他一人，2026-12-31 定案）
     this.log = [];
@@ -303,6 +323,8 @@ class Game {
     this.board = [];
     this.shownCards = null;
     this.pendingShow = null;
+    this.runout = null;
+    this.showdownReveal = null;
     this.lastFoldId = null;
     this.lastResult = null;
     let di = 0;
@@ -457,17 +479,16 @@ class Game {
     this.currentBet = 0;
     this.lastRaiseSize = this.bb;
     const active = this.activeInHand();
+    if (this.street === 'river') { this.settleShowdown(); return; }
+    const canAct = active.filter(p => !p.allIn);
+    if (canAct.length === 0) { // 全員全下（無後續下注）：不先發牌，改走伺服器節奏的慢速開牌逐張開
+      this.startRunout();
+      return;
+    }
     if (this.street === 'preflop') { this.street = 'flop'; this.board = this.deck.slice(this.deckPos, this.deckPos + 3); this.deckPos += 3; }
     else if (this.street === 'flop') { this.street = 'turn'; this.board.push(this.deck[this.deckPos++]); }
     else if (this.street === 'turn') { this.street = 'river'; this.board.push(this.deck[this.deckPos++]); }
-    else if (this.street === 'river') { this.settleShowdown(); return; }
     this.addLog(`— ${ { flop: '翻牌', turn: '轉牌', river: '河牌' }[this.street] }：${this.board.map(cardCode).join(' ')} —`);
-    const canAct = active.filter(p => !p.allIn);
-    if (canAct.length === 0) { // 全員全下：直接開完
-      while (this.board.length < 5) this.board.push(this.deck[this.deckPos++]);
-      this.settleShowdown();
-      return;
-    }
     // 翻後由莊家後第一位可行動者先動
     const order = this.players;
     const dIdx = order.findIndex(p => p.id === this.dealerId);
@@ -475,6 +496,31 @@ class Game {
       const cand = order[(dIdx + k) % order.length];
       if (cand.inHand && !cand.folded && !cand.allIn) { this.setTurn(cand); return; }
     }
+  }
+
+  /* 全員全下慢速開牌（2026-12-31 定案）：公共牌逐張開——翻牌三張一張一張（間隔約 550ms）、
+   * 轉牌／河牌前停頓約 950ms，首張約 600ms 後開；整段約 3.6 秒走到攤牌，
+   * 再由前端依 showdownReveal 順序逐家翻底牌（約 0.45 秒一家）。伺服器計時、全桌同步。 */
+  startRunout() {
+    this.turnId = null;
+    this.runout = { nextAt: this.t + 600 };
+    this.addLog('🔥 全員全下，逐張開牌…');
+  }
+  runoutStep() {
+    const active = this.activeInHand();
+    if (active.length === 1) { this.runout = null; this.endByFold(active[0]); return; }
+    if (active.length === 0 || this.board.length >= 5) { this.runout = null; this.settleShowdown(); return; }
+    this.board.push(this.deck[this.deckPos++]);
+    const n = this.board.length;
+    if (n <= 3) this.street = 'flop';
+    else if (n === 4) this.street = 'turn';
+    else this.street = 'river';
+    if (n === 3 || n === 4 || n === 5) {
+      this.addLog(`— ${ { 3: '翻牌', 4: '轉牌', 5: '河牌' }[n] }：${this.board.map(cardCode).join(' ')} —`);
+    }
+    if (n >= 5) { this.runout = null; this.settleShowdown(); return; }
+    const nextN = n + 1;
+    this.runout.nextAt = this.t + (nextN >= 4 ? 950 : 550); // 跨街（轉牌／河牌）停頓久一點
   }
 
   endByFold(winner) {
@@ -496,6 +542,7 @@ class Game {
         lastFoldId: this.lastFoldId,
         classification: this.classifyShow(winner),
         resolved: false,
+        picking: false, // 秀一張選牌子狀態：贏家已點「秀一張」、還沒選要秀哪一張
         createdAt: this.t,
       };
       this.phase = 'showWindow';
@@ -510,6 +557,8 @@ class Game {
   settleShowdown() {
     this.street = 'showdown';
     this.turnId = null;
+    // 攤牌亮牌順序：未棄牌者依座位順序（前端逐家翻牌用）
+    this.showdownReveal = this.activeInHand().map(p => p.id);
     const pots = this.potsBreakdown();
     const results = [];
     let firstWinner = null;
@@ -587,11 +636,17 @@ class Game {
    * - 不秀＝回血 +12（上限 100），牌不公開；補血只能靠不秀，舊「秀牌選補血」路徑已移除
    * - 護盾（2026-12-31 追加定案）：不秀回血溢出轉護盾（上限 30、不衰減、跨手保留）；被扣血先扣盾再扣血
    * - 怒氣機制整個移除：無疊層、無倍率、無總上限 */
-  showDecision(playerId, choice) {
+  showDecision(playerId, choice, cardIndex) {
     if (this.phase !== 'showWindow' || !this.pendingShow) return { error: '不在秀牌時間' };
     const ps = this.pendingShow;
     if (ps.winnerId !== playerId || ps.resolved) return { error: '只有贏家能決定秀牌' };
     const winner = this.player(playerId);
+    /* 秀一張改由贏家自己選秀哪一張（2026-12-31 定案）：沒帶 cardIndex 的 show1 先進入選牌子狀態，
+     * 計時照舊不延長；帶 cardIndex 才真正結算。逾時未選由 tick 的逾時路徑照舊走不秀，不自動亂選。 */
+    if (choice === 'show1' && cardIndex == null) {
+      ps.picking = true;
+      return { ok: true, picking: true };
+    }
     ps.resolved = true;
     if (choice === 'none') {
       // 不秀：先回血 +12，溢出自動轉護盾（上限 30）；紀錄寫實際補血／轉盾數字，不假裝
@@ -610,7 +665,8 @@ class Game {
       return { ok: true };
     }
     const half = choice === 'show1';
-    const shown = half ? [winner.cards[0]] : winner.cards.slice();
+    const pickIdx = Number(cardIndex) === 1 ? 1 : 0;
+    const shown = half ? [winner.cards[pickIdx]] : winner.cards.slice();
     this.shownCards = { playerId: winner.id, cards: shown.map(c => ({ ...c })) };
     this.phaseEndsAt = this.t + 4000; // 秀牌結果（秀出的牌＋攻防雙方反應）整段停留 4 秒再進下一手（2026-12-30 用戶定案；決定窗本身仍 3 秒不變）
     const cls = ps.classification;
@@ -668,6 +724,10 @@ class Game {
   /* ---------- 主迴圈 ---------- */
   tick(now) {
     this.t = now;
+    if (this.runout) { // 全員全下慢速開牌：伺服器節奏逐張開，無人可行動
+      if (now >= this.runout.nextAt) this.runoutStep();
+      return;
+    }
     if (this.phase === 'playing' && this.turnId) {
       const p = this.player(this.turnId);
       if (!p) { this.afterAction(); return; }
@@ -702,9 +762,11 @@ class Game {
       if (w && w.isBot) {
         if (w.hp < 40 && w.hp < 100) {
           this.showDecision(w.id, 'none');
+        } else if (Math.random() < 0.75) {
+          this.showDecision(w.id, 'show2');
         } else {
-          const choice = Math.random() < 0.75 ? 'show2' : 'show1';
-          this.showDecision(w.id, choice);
+          // 秀一張：照分類挑牌（炸唬挑嚇人的、實力挑關鍵張、普通挑小張）
+          this.showDecision(w.id, 'show1', botPickShowCard(w.cards, this.board, this.pendingShow.classification.kind));
         }
       }
     }
@@ -736,17 +798,28 @@ class Game {
 
   /* ---------- 對外狀態（遮罩他人底牌） ---------- */
   viewFor(viewerId) {
-    const inShowdown = this.street === 'showdown' || this.phase === 'handEnd' || this.phase === 'showWindow';
+    /* 底牌遮罩（2026-12-31 修復）：逐人判定，不再用 phase 推斷公開——
+     * 舊版把 showWindow／handEnd 也算「攤牌」，決定窗 3 秒內贏家底牌就明牌送給全桌、
+     * 一般模式 handEnd 同漏、秀一張時未選的第二張也被翻開。
+     * 現行規則：本人看自己的牌；秀牌者只公開他選秀的那幾張（沒選的回 null）；
+     * 其餘僅在真攤牌（street==='showdown'）時公開未棄牌者；其他一律 null。 */
     const players = this.players.map(p => {
       const isSelf = p.id === viewerId;
-      const revealed = isSelf || (inShowdown && p.inHand && !p.folded) || (this.shownCards && this.shownCards.playerId === p.id);
+      let cards = [];
+      if (p.inHand) {
+        if (isSelf) cards = p.cards;
+        else if (this.shownCards && this.shownCards.playerId === p.id) {
+          cards = p.cards.map(c => this.shownCards.cards.some(sc => sc.r === c.r && sc.s === c.s) ? c : null);
+        } else if (this.street === 'showdown' && !p.folded) cards = p.cards;
+        else cards = p.cards.map(() => null);
+      }
       return {
         id: p.id, name: p.name, isBot: p.isBot,
         // 電腦個性（緊兇／鬆兇等）只供伺服器內部決策，絕不送給客戶端，避免被從狀態資料看出
         chips: p.chips, hp: p.hp, shield: p.shield || 0, inHand: p.inHand, folded: p.folded, allIn: p.allIn,
         streetBet: p.streetBet, committed: p.committed, eliminated: p.eliminated,
         lastAction: p.lastAction, isDealer: p.id === this.dealerId, isTurn: p.id === this.turnId,
-        cards: p.inHand ? (revealed ? p.cards : p.cards.map(() => null)) : [],
+        cards,
         cardCount: p.inHand ? p.cards.length : 0,
       };
     });
@@ -762,14 +835,18 @@ class Game {
       turnMsLeft: turnP ? Math.max(0, (turnP.isBot ? this.botActAt : this.turnDeadline) - this.t) : 0,
       turnIsBot: turnP ? turnP.isBot : false,
       deckHash: this.deckHash,
-      revealedDeck: (this.phase === 'handEnd' || this.phase === 'showWindow' || this.phase === 'waiting' || this.phase === 'matchOver') ? this.revealedDeck : null,
+      // 完整牌序在本手完全結束後才公開供驗證；秀牌決定窗期間不送，否則等於提前洩漏所有底牌
+      revealedDeck: (this.phase === 'handEnd' || this.phase === 'waiting' || this.phase === 'matchOver') ? this.revealedDeck : null,
       pendingShow: this.pendingShow && this.phase === 'showWindow' ? {
         winnerId: this.pendingShow.winnerId,
-        kind: this.pendingShow.classification.kind,
+        // 秀的分類（實力／普通／炸唬）只給贏家本人，其他人決定前不得先知道
+        kind: viewerId === this.pendingShow.winnerId ? this.pendingShow.classification.kind : null,
         msLeft: Math.max(0, this.phaseEndsAt - this.t),
         resolved: this.pendingShow.resolved,
+        picking: !!this.pendingShow.picking,
       } : null,
       shownCards: this.shownCards,
+      showdownReveal: this.street === 'showdown' ? this.showdownReveal : null,
       lastResult: this.lastResult,
       log: this.log.slice(-40),
       seatedCount: this.players.length,
@@ -778,4 +855,4 @@ class Game {
   }
 }
 
-module.exports = { Game, evaluate7, compareScore, deckString, hashDeckString, fullDeck, cryptoShuffle, cardCode, HAND_NAMES, PERSONALITIES, preflopStrength, postflopStrength, botDecide };
+module.exports = { Game, evaluate7, compareScore, deckString, hashDeckString, fullDeck, cryptoShuffle, cardCode, HAND_NAMES, PERSONALITIES, preflopStrength, postflopStrength, botDecide, botPickShowCard };

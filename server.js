@@ -121,7 +121,7 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, r.error ? 400 : 200, r);
         }
         if (action === 'show') {
-          const r = room.game.showDecision(me.id, body.choice);
+          const r = room.game.showDecision(me.id, body.choice, body.cardIndex);
           return sendJson(res, r.error ? 400 : 200, r);
         }
         if (action === 'bot') {
