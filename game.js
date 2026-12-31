@@ -228,7 +228,7 @@ class Game {
     this.pendingShow = null;
     this.lastResult = null;
     this.shownCards = null; // {playerId, cards:[...]} 秀牌攤在桌面
-    this.anger = new Map(); // `${victimId}>${blufferId}` -> 0..3
+    this.lastFoldId = null; // 本手最後一位棄牌者（血條秀牌只扣他一人，2026-12-31 定案）
     this.log = [];
     this.t = Date.now();
     this.stats = { botDecisions: 0, botFolds: 0, botWins: 0, handsPlayed: 0 };
@@ -247,6 +247,7 @@ class Game {
       personality: isBot ? PERSONALITY_KEYS[crypto.randomInt(0, PERSONALITY_KEYS.length)] : null,
       chips: this.startChips,
       hp: 100,
+      shield: 0, // 血條護盾（不秀回血溢出轉入，上限 30，被扣血先扣盾；不衰減、跨手保留）
       cards: [],
       folded: true,
       allIn: false,
@@ -302,6 +303,7 @@ class Game {
     this.board = [];
     this.shownCards = null;
     this.pendingShow = null;
+    this.lastFoldId = null;
     this.lastResult = null;
     let di = 0;
     // 發牌：逐位輪流兩圈（牌序即 deck 順序，無燒牌，方便驗證）
@@ -427,6 +429,7 @@ class Game {
   }
   applyFold(p, label) {
     p.folded = true; p.acted = true; p.lastAction = label;
+    this.lastFoldId = p.id;
     this.addLog(`${p.name} ${label}`);
   }
   afterAction() {
@@ -490,6 +493,7 @@ class Game {
       this.pendingShow = {
         winnerId: winner.id,
         foldedOpps,
+        lastFoldId: this.lastFoldId,
         classification: this.classifyShow(winner),
         resolved: false,
         createdAt: this.t,
@@ -573,59 +577,71 @@ class Game {
     const betRatio = winner.committed / pot;
     const foldedCount = this.players.filter(p => p.inHand && p.id !== winner.id).length;
     let base = 12 + (0.42 - Math.max(eq, 0)) * 22 + betRatio * 5 + Math.max(0, foldedCount - 1) * 2;
-    base = Math.round(Math.min(25, Math.max(14, base)));
+    // 炸唬 base 上限 25→14（2026-12-31 定案，經三輪真引擎模擬驗證 balance-sim-output3）：
+    // 原公式輸出下限本來就是 14，故上限改 14 後炸唬秀一律 14（秀一張 7），每秀平均扣血 ≈12.6
+    base = Math.round(Math.min(14, Math.max(14, base)));
     return { kind, eq: Math.round(eq * 100) / 100, bluffBase: base, handCat: sc[0] };
   }
-  showDecision(playerId, choice, mode2) {
+  /* 血條秀牌 v2（2026-12-31 定案，模擬驗證 balance-sim-output3）：
+   * - 秀牌扣血，只扣「最後棄牌者」一人：實力秀 6／普通秀 3／炸唬秀 14（base 上限 14）；秀一張減半
+   * - 不秀＝回血 +12（上限 100），牌不公開；補血只能靠不秀，舊「秀牌選補血」路徑已移除
+   * - 護盾（2026-12-31 追加定案）：不秀回血溢出轉護盾（上限 30、不衰減、跨手保留）；被扣血先扣盾再扣血
+   * - 怒氣機制整個移除：無疊層、無倍率、無總上限 */
+  showDecision(playerId, choice) {
     if (this.phase !== 'showWindow' || !this.pendingShow) return { error: '不在秀牌時間' };
     const ps = this.pendingShow;
     if (ps.winnerId !== playerId || ps.resolved) return { error: '只有贏家能決定秀牌' };
     const winner = this.player(playerId);
     ps.resolved = true;
-    if (choice === 'none') { this.addLog(`${winner.name} 選擇不秀牌`); this.phaseEndsAt = Math.min(this.phaseEndsAt, this.t + 400); return { ok: true }; }
+    if (choice === 'none') {
+      // 不秀：先回血 +12，溢出自動轉護盾（上限 30）；紀錄寫實際補血／轉盾數字，不假裝
+      const before = winner.hp;
+      winner.hp = Math.min(100, winner.hp + 12);
+      const gained = winner.hp - before;
+      const overflow = 12 - gained;
+      const shieldBefore = winner.shield;
+      winner.shield = Math.min(30, winner.shield + overflow);
+      const shieldGained = winner.shield - shieldBefore;
+      if (gained > 0 && shieldGained > 0) this.addLog(`💚 ${winner.name} 不秀牌，回血 +${gained}（目前 ${winner.hp}），溢出轉護盾 +${shieldGained}（護盾 ${winner.shield}）`);
+      else if (gained > 0) this.addLog(`💚 ${winner.name} 不秀牌，回血 +${gained}（目前 ${winner.hp}）${overflow > 0 ? '，護盾已滿（30）' : ''}`);
+      else if (shieldGained > 0) this.addLog(`💚 ${winner.name} 不秀牌，血量已滿（100），轉護盾 +${shieldGained}（護盾 ${winner.shield}）`);
+      else this.addLog(`💚 ${winner.name} 不秀牌，但血量與護盾皆已滿（100／30），未補到`);
+      this.phaseEndsAt = Math.min(this.phaseEndsAt, this.t + 400);
+      return { ok: true };
+    }
     const half = choice === 'show1';
     const shown = half ? [winner.cards[0]] : winner.cards.slice();
     this.shownCards = { playerId: winner.id, cards: shown.map(c => ({ ...c })) };
     this.phaseEndsAt = this.t + 4000; // 秀牌結果（秀出的牌＋攻防雙方反應）整段停留 4 秒再進下一手（2026-12-30 用戶定案；決定窗本身仍 3 秒不變）
     const cls = ps.classification;
-    const victims = ps.foldedOpps.map(id => this.player(id)).filter(p => p && !p.eliminated);
     const eff = v => half ? Math.ceil(v / 2) : v;
-    // 玩家選「補血」就是補血：不分秀別（實力秀／普通秀／炸唬秀都一樣），秀兩張 +6、秀一張 +3，
-    // 同時放棄扣對方血。舊邏輯只有普通秀認補血，被判實力／炸唬時默默改走扣血、補血變 0（空間版同款 bug，2026-12-31 用戶指示修）。
-    // 紀錄回報「實際」補到的數字；血量已滿要明寫已滿，不假裝有補。
-    if (mode2 === 'heal') {
-      const before = winner.hp;
-      winner.hp = Math.min(100, winner.hp + eff(6));
-      const gained = winner.hp - before;
-      if (gained > 0) this.addLog(`💚 ${winner.name} 秀牌補血，實際補 +${gained} 血（目前 ${winner.hp}）`);
-      else this.addLog(`💚 ${winner.name} 秀牌補血，但血量已滿（100），未補到血`);
-      return { ok: true };
-    }
+    // 扣血對象：只有最後棄牌者一人（且須在被唬名單內、未出局）
+    const victim = ps.lastFoldId ? this.player(ps.lastFoldId) : null;
+    const target = victim && ps.foldedOpps.includes(victim.id) && !victim.eliminated ? victim : null;
+    // 護盾吸收註記：紀錄同時寫總扣血與實際打到 HP 的量（反應分級看實扣）
+    const shieldNote = r => r && r.absorbed > 0 ? `（護盾擋下 ${r.absorbed}，實扣 ${r.hpDmg}）` : '';
     if (cls.kind === 'strong') {
-      for (const v of victims) this.damageHp(v, eff(5), winner, '實力秀');
-      this.addLog(`🔥 ${winner.name} 秀出${HAND_NAMES[cls.handCat]}（實力秀），對手各 -${eff(5)} 血`);
+      if (target) { const r = this.damageHp(target, eff(6), winner, '實力秀'); this.addLog(`🔥 ${winner.name} 秀出${HAND_NAMES[cls.handCat]}（實力秀），${target.name} -${eff(6)} 血${shieldNote(r)}`); }
+      else this.addLog(`🔥 ${winner.name} 秀出${HAND_NAMES[cls.handCat]}（實力秀）`);
     } else if (cls.kind === 'normal') {
-      // 補血已在上方統一處理（mode2==='heal' 先行返回），走到這裡的普通秀一律扣血
-      for (const v of victims) this.damageHp(v, eff(3), winner, '普通秀');
-      this.addLog(`✨ ${winner.name} 普通秀牌，對手各 -${eff(3)} 血`);
+      if (target) { const r = this.damageHp(target, eff(3), winner, '普通秀'); this.addLog(`✨ ${winner.name} 普通秀牌，${target.name} -${eff(3)} 血${shieldNote(r)}`); }
+      else this.addLog(`✨ ${winner.name} 普通秀牌`);
     } else {
-      for (const v of victims) {
-        const key = v.id + '>' + winner.id;
-        const stacks = this.anger.get(key) || 0;
-        const mult = [1, 1.25, 1.5, 1.75][Math.min(stacks, 3)];
-        const dmg = Math.min(30, Math.round(cls.bluffBase * mult * (half ? 0.5 : 1)));
-        this.anger.set(key, Math.min(3, stacks + 1));
-        this.damageHp(v, dmg, winner, '炸唬秀');
-        this.addLog(`😡 ${v.name} 被 ${winner.name} 炸唬秀牌，-${dmg} 血${stacks ? `（怒氣 ${stacks + 1} 層）` : ''}`);
-      }
-      if (!victims.length) this.addLog(`${winner.name} 秀出炸唬牌`);
+      const dmg = Math.round(cls.bluffBase * (half ? 0.5 : 1));
+      if (target) { const r = this.damageHp(target, dmg, winner, '炸唬秀'); this.addLog(`😡 ${target.name} 被 ${winner.name} 炸唬秀牌，-${dmg} 血${shieldNote(r)}`); }
+      else this.addLog(`${winner.name} 秀出炸唬牌`);
     }
     return { ok: true };
   }
   damageHp(victim, dmg, killer, why) {
-    victim.hp -= dmg;
+    // 先扣護盾、扣完才扣血；回傳 {absorbed, hpDmg} 供紀錄與反應分級（看實扣）
+    const absorbed = Math.min(victim.shield || 0, dmg);
+    victim.shield -= absorbed;
+    const hpDmg = dmg - absorbed;
+    victim.hp -= hpDmg;
     if (victim.hp <= 0 && !victim.eliminated) {
       victim.hp = 0;
+      victim.shield = 0;
       victim.eliminated = true;
       const bounty = victim.chips;
       victim.chips = 0;
@@ -636,12 +652,12 @@ class Game {
         this.addLog(`💀 ${victim.name} 血量歸零出局（${why}）`);
       }
     }
+    return { absorbed, hpDmg };
   }
 
   restart() {
     if (this.mode !== 'blood') return { error: '一般模式不用重開' };
-    for (const p of this.players) { p.chips = this.startChips; p.hp = 100; p.eliminated = false; p.totalWins = 0; }
-    this.anger.clear();
+    for (const p of this.players) { p.chips = this.startChips; p.hp = 100; p.shield = 0; p.eliminated = false; p.totalWins = 0; }
     this.handNumber = 0;
     this.phase = 'waiting';
     this.matchPending = false;
@@ -679,25 +695,25 @@ class Game {
       }
       return;
     }
-    // 電腦贏家在秀牌窗內自行決定（依個性有時秀、有時不秀）
+    // 電腦贏家在秀牌窗內自行決定，比照真人新規則（2026-12-31 定案，門檻同模擬的自適應 40）：
+    // HP < 40 且未滿血 → 不秀回血 +12；血量健康 → 秀牌扣血（多數秀兩張、偶爾秀一張）
     if (this.phase === 'showWindow' && this.pendingShow && !this.pendingShow.resolved && now >= this.pendingShow.createdAt + 700) {
       const w = this.player(this.pendingShow.winnerId);
       if (w && w.isBot) {
-        const showProb = { TAG: 0.35, LAG: 0.55, TP: 0.20, LP: 0.40 }[w.personality] ?? 0.35;
-        if (Math.random() < showProb) {
-          const choice = Math.random() < 0.75 ? 'show2' : 'show1';
-          const mode2 = Math.random() < 0.6 ? 'drain' : 'heal';
-          this.showDecision(w.id, choice, mode2);
-        } else {
+        if (w.hp < 40 && w.hp < 100) {
           this.showDecision(w.id, 'none');
+        } else {
+          const choice = Math.random() < 0.75 ? 'show2' : 'show1';
+          this.showDecision(w.id, choice);
         }
       }
     }
     if ((this.phase === 'showWindow' || this.phase === 'handEnd') && now >= this.phaseEndsAt) {
       if (this.phase === 'showWindow' && this.pendingShow && !this.pendingShow.resolved) {
+        // 逾時＝自動不秀：走 showDecision 的不秀路徑，規則一致（回血 +12、紀錄照實）
         const w = this.player(this.pendingShow.winnerId);
-        if (w) this.addLog(`${w.name} 未決定秀牌，自動不秀`);
-        this.pendingShow.resolved = true;
+        if (w) this.showDecision(w.id, 'none');
+        if (this.pendingShow) this.pendingShow.resolved = true;
       }
       this.phase = 'waiting';
       if (this.matchPending) {
@@ -727,7 +743,7 @@ class Game {
       return {
         id: p.id, name: p.name, isBot: p.isBot,
         // 電腦個性（緊兇／鬆兇等）只供伺服器內部決策，絕不送給客戶端，避免被從狀態資料看出
-        chips: p.chips, hp: p.hp, inHand: p.inHand, folded: p.folded, allIn: p.allIn,
+        chips: p.chips, hp: p.hp, shield: p.shield || 0, inHand: p.inHand, folded: p.folded, allIn: p.allIn,
         streetBet: p.streetBet, committed: p.committed, eliminated: p.eliminated,
         lastAction: p.lastAction, isDealer: p.id === this.dealerId, isTurn: p.id === this.turnId,
         cards: p.inHand ? (revealed ? p.cards : p.cards.map(() => null)) : [],
