@@ -630,8 +630,8 @@ const lastGeom = { fw: 0, fh: 0, zones: null, seats: {}, stacks: {}, shown: null
 window.__pokerGeom = () => lastGeom;
 
 /* ---------- 反應與飄字（由狀態差異與紀錄驅動，全桌同步看到） ---------- */
-const prevHp = {};      // pid -> 上次血量（算扣血／補血飄字）
-const angerLv = {};     // pid -> 怒氣層數（被炸唬累積，新一手遞減）
+const prevHp = {};      // pid -> 上次血量（算扣血／回血飄字與反應分級）
+const prevShield = {};  // pid -> 上次護盾（算護盾被扣／盾碎反應）
 const reactions = {};   // pid -> {cls, until} 短暫反應姿勢
 const lastPos = {};     // pid -> 目前顯示座標（飄字定位用）
 const headPos = {};     // pid -> 角色頭頂座標 {x,y}（%）（反應飄字起點，不壓到牌）
@@ -665,7 +665,7 @@ function buildSeat(p, blood) {
     seat.innerHTML = `
       <div class="mainrow">
         <div class="charcol">
-          <div class="hpwrap"><span class="hpheart">❤️</span><div class="hpbar"><div></div></div><span class="hpnum"></span></div>
+          <div class="hpwrap"><span class="hpheart">❤️</span><div class="hpbar"><div></div></div><span class="hpnum"></span><span class="shieldnum hidden"></span></div>
           <div class="charwrap"><img class="charimg" alt=""></div>
         </div>
         <div class="cards"></div>
@@ -690,6 +690,7 @@ function buildSeat(p, blood) {
     root: seat, blood,
     hpFill: seat.querySelector('.hpbar > div'),
     hpNum: seat.querySelector('.hpnum'),
+    shieldNum: seat.querySelector('.shieldnum'),
     nm: seat.querySelector('.nm'),
     chips: seat.querySelector('.chips'),
     badges: seat.querySelector('.badges'),
@@ -868,12 +869,19 @@ function render() {
     let cls = 'seat' + (blood ? ' bloodseat mode-' + seatMode : '') + (p.id === s.youId ? ' me' : '') + (p.isTurn && s.phase === 'playing' ? ' turn' : '') + (p.folded && p.inHand ? ' folded' : '') + (p.eliminated ? ' eliminated' : '');
     if (seat.classList.contains('allinPulse')) cls += ' allinPulse';
     if (seat.className !== cls) seat.className = cls;
-    // 血條（血條模式）
+    // 血條（血條模式）；護盾顯示在血條同一列（數字後面），盾為 0 時隱藏不佔位
     if (blood) {
       const w = Math.max(0, p.hp) + '%';
       if (R.hpFill.style.width !== w) R.hpFill.style.width = w;
       const hn = String(p.hp);
       if (R.hpNum.textContent !== hn) R.hpNum.textContent = hn;
+      const sh = p.shield || 0;
+      if (R.shieldNum) {
+        const shTxt = '🛡️' + sh;
+        if (sh > 0 && R.shieldNum.textContent !== shTxt) R.shieldNum.textContent = shTxt;
+        const hide = sh <= 0;
+        if (R.shieldNum.classList.contains('hidden') !== hide) R.shieldNum.classList.toggle('hidden', hide);
+      }
     }
     // 角色圖：src 沒變就不重設，避免圖片重載閃爍
     const src = `assets/chars/${charOf(p).key}.png`;
@@ -912,12 +920,9 @@ function render() {
       if (R.pillEl.className !== pcls) R.pillEl.className = pcls;
       if (R.pillEl.textContent !== txt) R.pillEl.textContent = txt;
     } else if (R.pillEl) { R.pillEl.remove(); R.pillEl = null; }
-    // 反應／怒氣狀態套到角色身上（toggle 同步，不重啟進行中的動畫）
+    // 反應狀態套到角色身上（toggle 同步，不重啟進行中的動畫）
     const cw = R.charwrap;
     if (cw && blood) {
-      const lv = angerLv[p.id] || 0;
-      cw.classList.toggle('anger1', lv === 1);
-      cw.classList.toggle('anger2', lv >= 2);
       const rx = reactions[p.id];
       const now = Date.now();
       for (const c of RX_CLASSES) {
@@ -955,7 +960,7 @@ function render() {
   }
   // 已離開玩家的座位節點清掉
   for (const [pid, R] of seatNodes) {
-    if (!seenPids.has(pid)) { R.root.remove(); seatNodes.delete(pid); delete prevHp[pid]; delete lastPos[pid]; delete headPos[pid]; }
+    if (!seenPids.has(pid)) { R.root.remove(); seatNodes.delete(pid); delete prevHp[pid]; delete prevShield[pid]; delete lastPos[pid]; delete headPos[pid]; }
   }
   // 秀牌攤牌：專屬展示位置（從贏家座位朝 8 方向找空位，不撞保留區／任何座位組與關鍵元素）
   if (s.shownCards) {
@@ -1008,20 +1013,36 @@ function render() {
       });
     }
   }
-  // 血量變化飄字（扣血紅字／補血綠字）＋受傷反應：從角色頭頂起飄，不壓到牌
+  // 血量變化飄字（扣血紅字／回血綠字）＋受傷反應：從角色頭頂起飄，不壓到牌
+  // 反應強度依「單發扣血量」分級（2026-12-31 定案，取代舊怒氣層數分級）：
+  //   重（扣 ≥11，或被打到出局）：噴血＋倒地（bloodSplat）
+  //   中（扣 6–10）：受傷姿勢 1.4 秒＋💢 飄字
+  //   輕（扣 1–5）：短促受傷姿勢 0.7 秒
   if (blood) {
     for (const p of s.players) {
       const prev = prevHp[p.id];
+      const prevS = prevShield[p.id];
+      const curS = p.shield || 0;
+      const shieldLost = prevS !== undefined && curS < prevS;
       if (prev !== undefined && prev !== p.hp) {
         const d = p.hp - prev;
         if (d < 0) {
           spawnFx(p.id, 'dmg', String(d), undefined, true);
-          if (d <= -12 || p.hp <= 0) bloodSplat(p.id); else setReaction(p.id, 'rx-hurt', 1400);
+          if (shieldLost) spawnFx(p.id, 'shieldbreak', '🛡️💥', -18, true); // 護盾擋下了一部分
+          const dmgAmt = -d;
+          if (dmgAmt >= 11 || p.hp <= 0) bloodSplat(p.id);
+          else if (dmgAmt >= 6) { setReaction(p.id, 'rx-hurt', 1400); spawnFx(p.id, 'smoke', '💢', 16, true); }
+          else setReaction(p.id, 'rx-hurt', 700);
         } else {
           spawnFx(p.id, 'heal', '+' + d, undefined, true);
         }
+      } else if (shieldLost) {
+        // 傷害全被護盾擋下（HP 沒動）：盾碎反應，不噴血、只短促受傷
+        spawnFx(p.id, 'shieldbreak', '🛡️💥', undefined, true);
+        setReaction(p.id, 'rx-hurt', 700);
       }
       prevHp[p.id] = p.hp;
+      prevShield[p.id] = curS;
     }
   }
 
@@ -1144,24 +1165,30 @@ function render() {
     sp.classList.remove('hidden');
     const mine = s.pendingShow.winnerId === s.youId;
     const secs = Math.ceil(s.pendingShow.msLeft / 1000);
-    const sig = ['sw', s.pendingShow.winnerId, s.pendingShow.resolved ? 1 : 0, s.pendingShow.kind || '', secs, mine ? 1 : 0].join('|');
+    const meP = mine ? s.players.find(p => p.id === s.youId) : null;
+    const healAmt = meP ? Math.max(0, Math.min(12, 100 - meP.hp)) : 12;
+    const shieldGain = meP ? Math.max(0, Math.min(12 - healAmt, 30 - (meP.shield || 0))) : 0;
+    const noneLabel = !meP ? '不秀'
+      : (healAmt <= 0 && shieldGain <= 0) ? '不秀（血・盾已滿）'
+      : (healAmt > 0 && shieldGain > 0) ? `不秀（回血 +${healAmt}・轉盾 +${shieldGain}）`
+      : healAmt > 0 ? `不秀（回血 +${healAmt}）`
+      : `不秀（轉護盾 +${shieldGain}）`;
+    const sig = ['sw', s.pendingShow.winnerId, s.pendingShow.resolved ? 1 : 0, s.pendingShow.kind || '', secs, mine ? 1 : 0, healAmt, shieldGain].join('|');
     if (sig === showSig) { /* 內容沒變，不重建（按鈕不被 poll 打斷） */ }
     else if (mine && !s.pendingShow.resolved) {
       const kind = s.pendingShow.kind;
-      const kindText = kind === 'strong' ? '實力秀：對手各 -5 血' : kind === 'normal' ? '普通秀：選扣對手血或補自己血' : '炸唬秀：扣血更重（看離譜度與怒氣）';
-      sp.innerHTML = `<div>你贏了這一手，要秀牌嗎？（${kindText}）剩 ${secs} 秒</div>
+      const kindText = kind === 'strong' ? '實力秀：最後棄牌者 -6 血' : kind === 'normal' ? '普通秀：最後棄牌者 -3 血' : '炸唬秀：最後棄牌者 -14 血';
+      sp.innerHTML = `<div>你贏了這一手，要秀牌嗎？（${kindText}；秀一張減半）剩 ${secs} 秒</div>
         <div class="row">
           <button data-show="show2" class="primary">秀兩張</button>
           <button data-show="show1">秀一張</button>
-          <button data-show="none">不秀</button>
-          ${kind === 'normal' ? '<button data-show="show2heal" class="primary">秀兩張・補血</button>' : ''}
+          <button data-show="none">${noneLabel}</button>
         </div>`;
       sp.querySelectorAll('button').forEach(b => b.onclick = async () => {
         ensureAudio(); sfx.swish();
         const v = b.dataset.show;
-        const choice = v === 'none' ? 'none' : v.startsWith('show1') ? 'show1' : 'show2';
-        const mode2 = v === 'show2heal' ? 'heal' : 'drain';
-        try { await api(`/api/rooms/${session.roomCode}/show`, { playerId: session.playerId, token: session.token, choice, mode2 }); poll(); } catch { /* 逾時等 */ }
+        const choice = v === 'none' ? 'none' : v === 'show1' ? 'show1' : 'show2';
+        try { await api(`/api/rooms/${session.roomCode}/show`, { playerId: session.playerId, token: session.token, choice }); poll(); } catch { /* 逾時等 */ }
       });
     } else {
       sp.innerHTML = `<div>等贏家決定要不要秀牌…（剩 ${secs} 秒）</div>`;
@@ -1176,7 +1203,6 @@ function render() {
   const live = lastLogLen > 0;
   if (s.handNumber !== lastHand && s.phase === 'playing') {
     sfx.deal(); lastHand = s.handNumber;
-    for (const k of Object.keys(angerLv)) angerLv[k] = Math.max(0, angerLv[k] - 1); // 新一手怒氣遞減
   }
   if (s.street !== lastStreet && s.phase === 'playing') { if (lastStreet) sfx.deal(); lastStreet = s.street; }
   if (s.log.length > lastLogLen) {
@@ -1184,17 +1210,12 @@ function render() {
     for (const text of entries) {
       const actor = s.players.find(p => text.startsWith(p.name));
       const ck = actor ? charOf(actor).key : undefined;
-      const bluff = text.match(/^😡 (.+) 被 (.+) 炸唬秀牌，-(\d+) 血(?:（怒氣 (\d+) 層）)?/);
+      const bluff = text.match(/^😡 (.+) 被 (.+) 炸唬秀牌，-(\d+) 血/);
       if (bluff) {
         sfx.swish();
         if (live) {
-          const victim = s.players.find(p => p.name === bluff[1]);
+          // 受害者反應改由血量變化路徑依單發扣血量分級觸發（見 prevHp 差異處）；這裡只給唬人者冷笑
           const bluffer = s.players.find(p => p.name === bluff[2]);
-          if (victim) {
-            angerLv[victim.id] = Math.min(3, bluff[4] ? Number(bluff[4]) : (angerLv[victim.id] || 0) + 1);
-            if (angerLv[victim.id] >= 2) { spawnFx(victim.id, 'smoke', '💨', -14, true); spawnFx(victim.id, 'smoke', '💢', 16, true); }
-            if (angerLv[victim.id] >= 3) bloodSplat(victim.id);
-          }
           if (bluffer) spawnFx(bluffer.id, 'smirk', '😏', undefined, true);
         }
       }

@@ -149,6 +149,7 @@ input, select { min-height: 48px; font-size: 16px; border-radius: 10px; border: 
 .hpwrap .hpbar { flex: 1; height: 9px; margin-top: 0; border: 1px solid rgba(0,0,0,.65); box-shadow: 0 1px 3px rgba(0,0,0,.6), inset 0 0 0 1px rgba(255,255,255,.25); }
 .hpwrap .hpbar > div { background: linear-gradient(180deg, #fca5a5 0%, #ef4444 45%, #b91c1c 100%); }
 .hpwrap .hpnum { font-size: 11px; font-weight: 800; color: #fff; text-shadow: 0 1px 2px #000, 0 0 4px #000; min-width: 20px; text-align: left; }
+.hpwrap .shieldnum { font-size: 10px; font-weight: 800; color: #dbeafe; background: rgba(37,99,235,.8); border: 1px solid rgba(191,219,254,.7); border-radius: 999px; padding: 0 5px; line-height: 15px; white-space: nowrap; text-shadow: 0 1px 1px rgba(0,0,0,.6); }
 .seat.turn .hpbar { animation: hpPulse .7s ease-in-out infinite alternate; }
 @keyframes hpPulse { from { box-shadow: 0 0 2px rgba(251,191,36,.4); } to { box-shadow: 0 0 12px rgba(251,191,36,.95); } }
 /* 浮字資訊（無方格）：強陰影保證在酒館背景上可讀 */
@@ -177,10 +178,6 @@ input, select { min-height: 48px; font-size: 16px; border-radius: 10px; border: 
 @keyframes rxWin { 0%, 100% { transform: none; } 25% { transform: translateY(-13px); } 50% { transform: translateY(0); } 70% { transform: translateY(-8px); } }
 .seat .charwrap.rx-hurt { animation: rxHurt 1.4s ease; }
 @keyframes rxHurt { 0%, 100% { transform: none; } 20% { transform: translateX(-5px); } 45% { transform: translateX(5px); } 70% { transform: translateX(-3px); } }
-.seat .charwrap.anger1 .charimg { filter: saturate(1.5) hue-rotate(-10deg) drop-shadow(0 0 6px rgba(239,68,68,.65)); }
-.seat .charwrap.anger2 .charimg { filter: saturate(1.8) hue-rotate(-16deg) brightness(1.06) drop-shadow(0 0 9px rgba(239,68,68,.9)); }
-.seat .charwrap.anger2 { animation: rxShake .45s ease infinite; }
-@keyframes rxShake { 0%, 100% { transform: translateX(0); } 25% { transform: translateX(-2px); } 75% { transform: translateX(2px); } }
 .seat .charwrap.rx-blood { animation: rxBlood 3.8s ease forwards; }
 @keyframes rxBlood { 0% { transform: none; } 12% { transform: rotate(9deg) translateY(2px); } 26% { transform: rotate(64deg) translateY(14px); } 82% { transform: rotate(72deg) translateY(17px); } 100% { transform: none; } }
 
@@ -188,6 +185,7 @@ input, select { min-height: 48px; font-size: 16px; border-radius: 10px; border: 
 .fx { position: absolute; transform: translate(-50%, -50%); z-index: 25; pointer-events: none; font-weight: 900; white-space: nowrap; }
 .fx.dmg { color: #f87171; font-size: 21px; text-shadow: 0 0 6px rgba(0,0,0,.9), 0 2px 2px #000, 0 0 14px rgba(239,68,68,.7); animation: floatUp 3.4s ease-out forwards; }
 .fx.heal { color: #4ade80; font-size: 19px; text-shadow: 0 0 6px rgba(0,0,0,.9), 0 2px 2px #000, 0 0 12px rgba(74,222,128,.7); animation: floatUp 3.4s ease-out forwards; }
+.fx.shieldbreak { font-size: 20px; animation: floatUp 3s ease-out forwards; filter: drop-shadow(0 2px 3px rgba(0,0,0,.7)); }
 .fx.smirk { font-size: 24px; animation: floatUp 3.4s ease-out forwards; filter: drop-shadow(0 2px 3px rgba(0,0,0,.7)); }
 .fx.smoke { font-size: 19px; animation: floatUp 3s ease-out forwards; opacity: .9; }
 .fx.blooddrop { font-size: 20px; animation: bloodFly 2.2s ease-out forwards; }
